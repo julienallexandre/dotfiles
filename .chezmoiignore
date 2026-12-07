@@ -1,0 +1,10 @@
+README.md
+LICENSE
+
+{{ if eq .chezmoi.os "linux" }}
+Library
+Library/**
+{{ if not (lookPath "zsh") }}
+.zshrc
+{{ end }}
+{{ end }}

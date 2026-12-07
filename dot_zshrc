@@ -31,8 +31,13 @@ fi
 alias eza='eza --icons=auto --long --all --header --total-size'
 
 # Lerd
-export PATH="/Users/julien/.local/share/lerd/bin:$PATH"
-fpath=(/Users/julien/.local/share/zsh/site-functions $fpath)
+lerd_bin="${XDG_DATA_HOME:-$HOME/.local/share}/lerd/bin"
+[[ -d "$lerd_bin" ]] && export PATH="$lerd_bin:$PATH"
+unset lerd_bin
+
+zsh_site_functions="${XDG_DATA_HOME:-$HOME/.local/share}/zsh/site-functions"
+[[ -d "$zsh_site_functions" ]] && fpath=("$zsh_site_functions" $fpath)
+unset zsh_site_functions
 autoload -Uz compinit && compinit
 
 # Ensure PATH entries are unique
