@@ -35,9 +35,10 @@ The goal is to maintain a clean, reproducible, and easy-to-manage setup across *
 
 ```text
 .
+├── .chezmoiignore
 ├── .gitignore
 ├── dot_zshrc
-├── private_dot_config/
+├── dot_config/
 │   └── eza/
 │       └── theme.yml
 ├── private_Library/
@@ -76,24 +77,25 @@ winget install twpayne.chezmoi
 
 ### 2. Initialize dotfiles
 
-Clone and apply the managed configuration:
-
-```bash
-chezmoi init --apply julienallexandre
-```
-
-Alternatively, review changes before applying:
+Initialize the source directory and review the proposed changes:
 
 ```bash
 chezmoi init julienallexandre
 chezmoi diff
-chezmoi apply
 ```
+
+Once you’ve reviewed the diff, run `chezmoi apply`.
 
 > [!IMPORTANT]
 > chezmoi manages configuration files, but does not automatically install the applications and shell plugins referenced by them. Install the necessary dependencies before using the configurations.
->
-> The current Ghostty configuration uses a macOS-specific location and should not be applied unchanged on other platforms.
+
+### Behavior on Fedora
+
+- The eza theme is managed at `~/.config/eza/theme.yml` without requesting private permissions on `~/.config`.
+- Chezmoi skips `~/.zshrc` on Linux when Zsh is unavailable. If you use Bash, you can still apply the eza theme. If you install Zsh, review `chezmoi diff` again before applying.
+- Chezmoi skips the macOS Ghostty directory on Linux. Keep your Fedora Ghostty settings in `~/.config/ghostty/config.ghostty`.
+
+`README.md` and `LICENSE` stay in the source repository.
 
 ## Usage
 
@@ -115,10 +117,11 @@ chezmoi diff
 chezmoi apply
 ```
 
-**Pull the latest changes and apply them**
+**Pull the latest changes and review them**
 
 ```bash
-chezmoi update
+chezmoi git -- pull --ff-only
+chezmoi diff
 ```
 
 **Add a new configuration file**
