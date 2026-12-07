@@ -1,0 +1,35 @@
+# Source global definitions
+if [ -f /etc/bashrc ]; then
+    . /etc/bashrc
+fi
+
+# User specific environment
+if ! [[ "$PATH" =~ "$HOME/.local/bin:$HOME/bin:" ]]; then
+    PATH="$HOME/.local/bin:$HOME/bin:$PATH"
+fi
+export PATH
+
+# User specific aliases and functions
+if [ -d ~/.bashrc.d ]; then
+    for rc in ~/.bashrc.d/*; do
+        if [ -f "$rc" ]; then
+            . "$rc"
+        fi
+    done
+fi
+unset rc
+
+#Starship
+eval "$(starship init bash)"
+
+# Bitwarden SSH Agent
+export SSH_AUTH_SOCK=/home/julien/.var/app/com.bitwarden.desktop/data/.bitwarden-ssh-agent.sock
+
+# Zed
+alias zed="flatpak run dev.zed.Zed"
+
+# Lerd
+export PATH="/home/julien/.local/share/lerd/bin:$PATH"
+
+# Eza
+alias eza='eza --color=always --icons=always -la --header --total-size'

@@ -10,6 +10,7 @@ The goal is to maintain a clean, reproducible, and easy-to-manage setup across *
 
 ### Shell
 
+- Bash — Fedora shell configuration with Starship and an eza alias
 - [Zsh](https://www.zsh.org/) — Unix shell
 - [Oh My Zsh](https://ohmyz.sh/) — Zsh configuration framework
 - [zsh-autosuggestions](https://github.com/zsh-users/zsh-autosuggestions) — Fish-like autosuggestions
@@ -37,6 +38,7 @@ The goal is to maintain a clean, reproducible, and easy-to-manage setup across *
 .
 ├── .chezmoiignore
 ├── .gitignore
+├── dot_bashrc
 ├── dot_zshrc
 ├── dot_config/
 │   └── eza/
@@ -91,7 +93,8 @@ Once you’ve reviewed the diff, run `chezmoi apply`.
 
 ### Behavior on Fedora
 
-- The eza theme is managed at `~/.config/eza/theme.yml` without requesting private permissions on `~/.config`.
+- The eza theme is managed at `~/.config/eza/theme.yml` without requesting private permissions on `~/.config`. In a new Bash session, the `eza` alias enables colors, icons, and a detailed listing.
+- `dot_bashrc` manages `~/.bashrc`. Review the diff before applying it on another machine. It uses Starship, the Zed Flatpak, and Bitwarden and Lerd paths under `/home/julien`.
 - Chezmoi skips `~/.zshrc` on Linux when Zsh is unavailable. If you use Bash, you can still apply the eza theme. If you install Zsh, review `chezmoi diff` again before applying.
 - Chezmoi skips the macOS Ghostty directory on Linux. Keep your Fedora Ghostty settings in `~/.config/ghostty/config.ghostty`.
 
