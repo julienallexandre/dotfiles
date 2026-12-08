@@ -28,6 +28,10 @@ The goal is to maintain a clean, reproducible, and easy-to-manage setup across *
 - [Lerd](https://lerd.sh/) — Local PHP development environment
 - [Symfony CLI](https://symfony.com/download) — Symfony development tools
 
+### System maintenance
+
+- `check-ublue-nvidia` — Fedora x86_64 diagnostic for Universal Blue NVIDIA open kernel modules.
+
 ### Security
 
 - [Bitwarden](https://bitwarden.com/) — SSH agent integration on macOS
@@ -43,6 +47,9 @@ The goal is to maintain a clean, reproducible, and easy-to-manage setup across *
 ├── dot_config/
 │   └── eza/
 │       └── theme.yml
+├── dot_local/
+│   └── bin/
+│       └── executable_check-ublue-nvidia
 ├── private_Library/
 │   └── private_Application Support/
 │       └── com.mitchellh.ghostty/
@@ -138,6 +145,24 @@ chezmoi add ~/.config/example/config
 ```bash
 chezmoi re-add ~/.zshrc
 ```
+
+### Check Universal Blue NVIDIA updates
+
+On Fedora x86_64 with Secure Boot enabled, run:
+
+```bash
+~/.local/bin/check-ublue-nvidia
+```
+
+The script checks whether the Universal Blue certificate is enrolled, reports the current NVIDIA driver and installed kernels, then compares the latest kernel in the Fedora repositories with the kernel and NVIDIA module RPMs in the Universal Blue image for that Fedora release.
+
+It requires Bash, DNF, RPM, Skopeo, jq, Podman, mokutil, modinfo, and network access to the Fedora repositories and GitHub Container Registry. It downloads the OCI image for inspection without starting the container or installing packages. It checks RPM compatibility metadata only. RPM signatures and the DNF transaction still need to be verified separately.
+
+| Exit code | Meaning |
+| --- | --- |
+| `1` | Matching kernel or NVIDIA module RPM is missing. |
+| `2` | The check could not complete, for example because a prerequisite is missing or Secure Boot is disabled. |
+| `3` | Matching RPMs were found. Review any certificate and rollback-kernel warnings. |
 
 ### Publishing changes
 
