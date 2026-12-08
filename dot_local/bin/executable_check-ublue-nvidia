@@ -1,0 +1,282 @@
+
+#!/usr/bin/env bash
+
+set -Eeuo pipefail
+
+export LC_ALL=C
+
+# Configuration
+REGISTRY="ghcr.io/ublue-os/akmods-nvidia-open"
+KEY="/etc/pki/ublue/public_key.der"
+
+FEDORA=$(rpm -E '%fedora')
+ARCH=$(uname -m)
+CURRENT_KERNEL=$(uname -r)
+
+IMAGE="${REGISTRY}:main-${FEDORA}"
+
+TMP_DIR=""
+CONTAINER=""
+
+# Couleurs
+if [[ -t 1 ]]; then
+    GREEN=$'\033[32m'
+    RED=$'\033[31m'
+    YELLOW=$'\033[33m'
+    BLUE=$'\033[36m'
+    RESET=$'\033[0m'
+else
+    GREEN="" RED="" YELLOW="" BLUE="" RESET=""
+fi
+
+info() {
+    printf '%s[INFO]%s %s\n' "$BLUE" "$RESET" "$*"
+}
+
+success() {
+    printf '%s[ OK ]%s %s\n' "$GREEN" "$RESET" "$*"
+}
+
+warn() {
+    printf '%s[WARN]%s %s\n' "$YELLOW" "$RESET" "$*"
+}
+
+fail() {
+    printf '%s[FAIL]%s %s\n' "$RED" "$RESET" "$*"
+    exit 2
+}
+
+wait_update() {
+    warn "$*"
+    warn "Ne pas mettre à jour le noyau pour le moment."
+    exit 1
+}
+
+cleanup() {
+    if [[ -n "$CONTAINER" ]]; then
+        podman rm -f "$CONTAINER" >/dev/null 2>&1 || true
+    fi
+
+    if [[ -n "$TMP_DIR" ]]; then
+        rm -rf -- "$TMP_DIR"
+    fi
+}
+
+trap cleanup EXIT
+trap 'fail "Erreur inattendue, ligne $LINENO."' ERR
+
+# Vérification des dépendances
+for cmd in rpm dnf skopeo jq podman mokutil \
+           modinfo uname tar awk sort grep; do
+    command -v "$cmd" >/dev/null 2>&1 ||
+        fail "Commande manquante : $cmd"
+done
+
+[[ "$ARCH" == "x86_64" ]] ||
+    fail "Architecture non prise en charge : $ARCH"
+
+printf '\n'
+printf '========================================\n'
+printf '   Universal Blue NVIDIA Update Check\n'
+printf '========================================\n\n'
+
+# Informations système
+info "Fedora : $FEDORA"
+info "Architecture : $ARCH"
+info "Noyau actuel : $CURRENT_KERNEL"
+
+# Secure Boot
+printf '\n--- Secure Boot ---\n'
+
+SB_STATE=$(mokutil --sb-state 2>&1) ||
+    fail "Impossible de vérifier Secure Boot."
+
+if grep -q '^SecureBoot enabled' <<< "$SB_STATE"; then
+    success "Secure Boot activé."
+else
+    fail "Secure Boot non activé."
+fi
+
+KEY_OK=0
+
+if [[ -f "$KEY" ]] &&
+    mokutil --test-key "$KEY" >/dev/null 2>&1; then
+    success "Certificat Universal Blue enregistré."
+    KEY_OK=1
+else
+    warn "Certificat Universal Blue absent ou non enregistré."
+fi
+
+# Pilote NVIDIA actuel
+printf '\n--- Pilote NVIDIA actuel ---\n'
+
+DRIVER_VERSION=$(modinfo -F version nvidia 2>/dev/null || true)
+DRIVER_SIGNER=$(modinfo -F signer nvidia 2>/dev/null || true)
+
+info "Version : ${DRIVER_VERSION:-inconnue}"
+info "Signataire : ${DRIVER_SIGNER:-inconnu}"
+
+if command -v nvidia-smi >/dev/null 2>&1 &&
+    nvidia-smi >/dev/null 2>&1; then
+    success "Pilote NVIDIA opérationnel."
+else
+    warn "Impossible de confirmer le fonctionnement de NVIDIA."
+fi
+
+# Recherche du dernier noyau Fedora
+printf '\n--- Dépôts Fedora ---\n'
+
+LATEST_KERNEL=$(dnf -q repoquery \
+    --refresh \
+    --repo=fedora \
+    --repo=updates \
+    --setopt=disable_excludes='*' \
+    --available \
+    --arch="$ARCH" \
+    --latest-limit=1 \
+    --queryformat='%{version}-%{release}.%{arch}' \
+    kernel-core) ||
+    fail "Impossible de consulter les dépôts Fedora."
+
+LATEST_KERNEL=$(printf '%s\n' "$LATEST_KERNEL" |
+    awk 'NF' | sort -u)
+
+[[ -n "$LATEST_KERNEL" ]] ||
+    fail "Aucun noyau disponible."
+
+[[ "$LATEST_KERNEL" != *$'\n'* ]] ||
+    fail "Plusieurs noyaux candidats détectés."
+
+info "Dernier noyau Fedora : $LATEST_KERNEL"
+
+if [[ "$LATEST_KERNEL" == "$CURRENT_KERNEL" ]]; then
+    success "Le noyau utilisé est déjà le dernier disponible."
+else
+    info "Un noyau différent est disponible."
+fi
+
+# Consultation du registre Universal Blue
+printf '\n--- Universal Blue ---\n'
+
+info "Image : $IMAGE"
+
+METADATA=$(skopeo inspect \
+    --override-arch amd64 \
+    "docker://${IMAGE}") ||
+    fail "Image Universal Blue indisponible."
+
+DIGEST=$(jq -er '.Digest' <<< "$METADATA") ||
+    fail "Digest OCI introuvable."
+
+[[ "$DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]] ||
+    fail "Digest OCI invalide."
+
+info "Digest : $DIGEST"
+
+# Utilisation du digest immuable
+PINNED_IMAGE="${REGISTRY}@${DIGEST}"
+
+TMP_DIR=$(mktemp -d)
+
+# Téléchargement sans exécuter l'image
+info "Récupération des paquets Universal Blue..."
+
+podman pull "$PINNED_IMAGE" ||
+    fail "Téléchargement impossible."
+
+CONTAINER=$(podman create "$PINNED_IMAGE" /bin/true) ||
+    fail "Impossible de préparer l'inspection."
+
+# Le conteneur n'est jamais démarré.
+podman export "$CONTAINER" > "$TMP_DIR/image.tar" ||
+    fail "Impossible d'inspecter l'image."
+
+tar -tf "$TMP_DIR/image.tar" > "$TMP_DIR/files.txt"
+
+# Recherche des RPM
+printf '\n--- Compatibilité noyau / NVIDIA ---\n'
+
+KERNEL_FOUND=0
+NVIDIA_FOUND=0
+
+while IFS= read -r path; do
+
+    filename="${path##*/}"
+
+    case "$filename" in
+
+        "kernel-core-${LATEST_KERNEL}.rpm")
+            success "Noyau correspondant trouvé."
+            KERNEL_FOUND=1
+            ;;
+
+        kmod-nvidia*.rpm)
+            tar -xOf "$TMP_DIR/image.tar" "$path" \
+                > "$TMP_DIR/module.rpm"
+
+            PROVIDES=$(rpm -qp --provides \
+                "$TMP_DIR/module.rpm")
+
+            REQUIRES=$(rpm -qp --requires \
+                "$TMP_DIR/module.rpm")
+
+            if printf '%s\n%s\n' "$PROVIDES" "$REQUIRES" |
+                awk -v kernel="$LATEST_KERNEL" '
+                    $1 == "kernel-uname-r" &&
+                    $2 == "=" &&
+                    $3 == kernel { found=1 }
+                    END { exit !found }
+                '; then
+
+                success "Module NVIDIA correspondant :"
+                info "$filename"
+
+                NVIDIA_FOUND=1
+            fi
+            ;;
+
+    esac
+
+done < "$TMP_DIR/files.txt"
+
+# Noyaux de secours
+printf '\n--- Noyaux de secours ---\n'
+
+INSTALLED_KERNELS=$(rpm -q kernel-core)
+
+printf '%s\n' "$INSTALLED_KERNELS"
+
+KERNEL_COUNT=$(printf '%s\n' "$INSTALLED_KERNELS" |
+    awk 'NF { n++ } END { print n+0 }')
+
+if (( KERNEL_COUNT >= 2 )); then
+    success "$KERNEL_COUNT noyaux installés."
+else
+    warn "Aucun noyau de secours supplémentaire."
+fi
+
+# Verdict
+printf '\n========================================\n'
+
+if (( KERNEL_FOUND == 0 )); then
+    wait_update "Noyau correspondant absent chez Universal Blue."
+fi
+
+if (( NVIDIA_FOUND == 0 )); then
+    wait_update "Module NVIDIA compatible non confirmé."
+fi
+
+if (( KEY_OK == 0 )); then
+    warn "Certificat Universal Blue non détecté."
+    warn "Migration ou configuration Secure Boot à vérifier."
+fi
+
+success "Compilation NVIDIA correspondante disponible."
+
+warn "Compatibilité des RPM détectée uniquement."
+warn "Signature cryptographique et transaction DNF non vérifiées."
+warn "Installation non autorisée automatiquement."
+
+printf '========================================\n'
+
+exit 3
