@@ -30,7 +30,9 @@ The goal is to maintain a clean, reproducible, and easy-to-manage setup across *
 
 ### System maintenance
 
-- `check-ublue-nvidia` — Fedora x86_64 diagnostic for Universal Blue NVIDIA open kernel modules.
+- `check-ublue-nvidia` — Check for compatible Fedora kernel and Universal Blue NVIDIA updates and stage verified RPMs.
+- `verify-ublue-module` — Verify kernel module signatures against the Universal Blue certificate.
+- `update-ublue-nvidia` — Simulate an update, apply a reviewed candidate, or verify the running system.
 
 ### Security
 
@@ -49,7 +51,9 @@ The goal is to maintain a clean, reproducible, and easy-to-manage setup across *
 │       └── theme.yml
 ├── dot_local/
 │   └── bin/
-│       └── executable_check-ublue-nvidia
+│       ├── executable_check-ublue-nvidia
+│       ├── executable_update-ublue-nvidia
+│       └── executable_verify-ublue-module
 ├── private_Library/
 │   └── private_Application Support/
 │       └── com.mitchellh.ghostty/
@@ -146,23 +150,29 @@ chezmoi add ~/.config/example/config
 chezmoi re-add ~/.zshrc
 ```
 
-### Check Universal Blue NVIDIA updates
+### Universal Blue NVIDIA maintenance
 
-On Fedora x86_64 with Secure Boot enabled, run:
+The updater targets Fedora 45 x86_64 with DNF5, Secure Boot, SELinux Enforcing, and Universal Blue NVIDIA open kernel modules. The apply workflow expects a Btrfs root and an existing `root-ublue-rescue` subvolume with its own BLS entry and files under `/boot/ublue-rescue`.
+
+Run the checks as your regular user:
 
 ```bash
 ~/.local/bin/check-ublue-nvidia
+~/.local/bin/update-ublue-nvidia
+~/.local/bin/update-ublue-nvidia --stage-test
+~/.local/bin/update-ublue-nvidia --verify
 ```
 
-The script checks whether the Universal Blue certificate is enrolled, reports the current NVIDIA driver and installed kernels, then compares the latest kernel in the Fedora repositories with the kernel and NVIDIA module RPMs in the Universal Blue image for that Fedora release.
+The updater defaults to a DNF simulation. Use `--stage-test` to simulate the current packages when no update is available. The scripts check the OCI signature and RPM contents, verify the Negativo17 RPM signatures and five NVIDIA module signatures, and check compatibility with the target kernel. The generic kmod RPM is authenticated by its digest in the signed OCI image. The test lot of 18 RPMs produced an empty DNF transaction because those versions were already installed. The running-system check also passed on Fedora kernel `7.3.8-300.fc45.x86_64` with NVIDIA `620.85.02`.
 
-It requires Bash, DNF, RPM, Skopeo, jq, Podman, mokutil, modinfo, and network access to the Fedora repositories and GitHub Container Registry. It downloads the OCI image for inspection without starting the container or installing packages. It checks RPM compatibility metadata only. RPM signatures and the DNF transaction still need to be verified separately.
+The scripts require the enrolled Universal Blue certificate and trusted public keys, plus DNF5, RPM, `python3-libdnf5`, `python3-rpm`, `distribution-gpg-keys`, Cosign, Skopeo, Podman, jq, mokutil, and the module tools. Applying updates also requires the Btrfs, GRUB, and SELinux administration tools.
 
-| Exit code | Meaning |
-| --- | --- |
-| `1` | Matching kernel or NVIDIA module RPM is missing. |
-| `2` | The check could not complete, for example because a prerequisite is missing or Secure Boot is disabled. |
-| `3` | Matching RPMs were found. Review any certificate and rollback-kernel warnings. |
+To keep a candidate, run `check-ublue-nvidia --stage`. Exit code `3` means a candidate was found. Use the printed staging directory with `update-ublue-nvidia --staging PATH` to review the plan.
+
+> [!IMPORTANT]
+> `--apply` still needs its first validation with a real update candidate. It rejects test lots and requires reviewed root-owned copies of the updater, module verifier, and Cosign in `/usr/local/lib/ublue-nvidia`, plus confirmation at the terminal.
+
+The apply workflow saves the Btrfs root, boot files, EFI partition, and DNF version locks before running the transaction. It keeps existing kernels and checks that the dedicated rescue entry is preserved. Replacing the generic kmod can leave an older regular kernel without its NVIDIA module. After reboot, use `update-ublue-nvidia --verify` to check the selected kernel, loaded driver, and signed modules.
 
 ### Publishing changes
 

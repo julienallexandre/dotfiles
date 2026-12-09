@@ -1,0 +1,110 @@
+#!/usr/bin/env python3
+
+import argparse
+import lzma
+import struct
+import subprocess
+import tempfile
+from pathlib import Path
+
+CERT = Path("/etc/pki/ublue/public_key.der")
+MAGIC = b"~Module signature appended~\n"
+
+
+def read_module(path):
+    if path.name.endswith(".ko.xz"):
+        return lzma.decompress(path.read_bytes())
+
+    if path.name.endswith(".ko.zst"):
+        return subprocess.check_output([
+            "zstd", "-d", "-q", "-c", "--", str(path)
+        ])
+
+    if path.name.endswith(".ko"):
+        return path.read_bytes()
+
+    raise ValueError("Format de module non pris en charge")
+
+
+def verify_module(path, directory, cert_pem):
+    data = read_module(path)
+
+    if not data.endswith(MAGIC):
+        raise ValueError("Signature absente")
+
+    end = len(data) - len(MAGIC)
+    header = end - 12
+
+    if header < 0:
+        raise ValueError("Signature invalide")
+
+    sig_len = struct.unpack(
+        ">I", data[header + 8:end]
+    )[0]
+
+    sig_start = header - sig_len
+
+    if sig_len == 0 or sig_start <= 0 or data[header + 2] != 2:
+        raise ValueError("Format de signature invalide")
+
+    signature = directory / "signature.der"
+    content = directory / "module.bin"
+
+    signature.write_bytes(data[sig_start:header])
+    content.write_bytes(data[:sig_start])
+
+    result = subprocess.run([
+        "openssl", "cms", "-verify",
+        "-binary",
+        "-inform", "DER",
+        "-in", str(signature),
+        "-content", str(content),
+        "-certfile", str(cert_pem),
+        "-nointern",
+        "-noverify",
+        "-out", "/dev/null",
+    ], capture_output=True, text=True)
+
+    if result.returncode != 0:
+        raise ValueError(result.stderr.strip())
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Verify Universal Blue kernel module signatures"
+    )
+
+    parser.add_argument(
+        "modules",
+        nargs="+",
+        type=Path,
+        help="Kernel module files"
+    )
+
+    args = parser.parse_args()
+
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            cert_pem = directory / "cert.pem"
+
+            subprocess.run([
+                "openssl", "x509",
+                "-inform", "DER",
+                "-in", str(CERT),
+                "-out", str(cert_pem),
+            ], check=True)
+
+            for module in args.modules:
+                verify_module(module, directory, cert_pem)
+                print(f"[ OK ] {module.name}: signature valide")
+
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        print(f"[FAIL] {error}")
+        return 2
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -5,20 +5,75 @@ set -Eeuo pipefail
 
 export LC_ALL=C
 
+# ============================================================
 # Configuration
+# ============================================================
+
 REGISTRY="ghcr.io/ublue-os/akmods-nvidia-open"
+
 KEY="/etc/pki/ublue/public_key.der"
+KEY_SHA256="4e5c68474cb133fd8984d9599762cece9100c3e6cd8a9709aeaabd85dd9e70d1"
 
-FEDORA=$(rpm -E '%fedora')
-ARCH=$(uname -m)
-CURRENT_KERNEL=$(uname -r)
+COSIGN_KEY="/etc/pki/ublue/cosign.pub"
+COSIGN_KEY_SHA256="af78ecfda6eb21c35195af3739341715e9cfc3f2f5911dd9c10b0670547bf6e8"
 
-IMAGE="${REGISTRY}:main-${FEDORA}"
+RPM_KEY="/etc/pki/ublue/RPM-GPG-KEY-slaanesh"
+RPM_KEY_SHA256="cd037a2d00bd3126e808d53921e28ca7bafabc1834abd675d4ad4b5b4d850f49"
+RPM_KEY_ID="97f3008993e8909b"
+
+MODULE_VERIFIER="$HOME/.local/bin/verify-ublue-module"
+
+# Codes de retour
+EXIT_UP_TO_DATE=0
+EXIT_WAIT=1
+EXIT_ERROR=2
+EXIT_UPDATE=3
+EXIT_DOWNGRADE=4
+EXIT_REBOOT=5
 
 TMP_DIR=""
 CONTAINER=""
+STAGE_MODE=0
+STAGE_TEST_MODE=0
+STAGE_DIR=""
+CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/ublue-nvidia"
 
+# Paquets NVIDIA attendus
+EXPECTED_PACKAGES=(
+    libnvidia-fbc.i686
+    libnvidia-fbc.x86_64
+    nvidia-driver.x86_64
+    nvidia-driver-common.i686
+    nvidia-driver-common.x86_64
+    nvidia-driver-cuda.x86_64
+    nvidia-driver-cuda-libs.i686
+    nvidia-driver-cuda-libs.x86_64
+    nvidia-driver-libs.i686
+    nvidia-driver-libs.x86_64
+    nvidia-kmod-common.noarch
+    nvidia-libXNVCtrl.x86_64
+    nvidia-modprobe.x86_64
+    nvidia-persistenced.x86_64
+    nvidia-settings.x86_64
+    nvidia-xconfig.x86_64
+    xorg-x11-nvidia.x86_64
+)
+
+EXPECTED_MODULES=(
+    nvidia
+    nvidia_drm
+    nvidia_modeset
+    nvidia_uvm
+    nvidia_peermem
+)
+
+declare -A FOUND_PACKAGES=()
+declare -A FOUND_MODULES=()
+
+# ============================================================
 # Couleurs
+# ============================================================
+
 if [[ -t 1 ]]; then
     GREEN=$'\033[32m'
     RED=$'\033[31m'
@@ -28,6 +83,10 @@ if [[ -t 1 ]]; then
 else
     GREEN="" RED="" YELLOW="" BLUE="" RESET=""
 fi
+
+# ============================================================
+# Fonctions
+# ============================================================
 
 info() {
     printf '%s[INFO]%s %s\n' "$BLUE" "$RESET" "$*"
@@ -43,13 +102,17 @@ warn() {
 
 fail() {
     printf '%s[FAIL]%s %s\n' "$RED" "$RESET" "$*"
-    exit 2
+    exit "$EXIT_ERROR"
+}
+
+section() {
+    printf '\n--- %s ---\n' "$*"
 }
 
 wait_update() {
     warn "$*"
     warn "Ne pas mettre à jour le noyau pour le moment."
-    exit 1
+    exit "$EXIT_WAIT"
 }
 
 cleanup() {
@@ -62,15 +125,156 @@ cleanup() {
     fi
 }
 
+verify_key() {
+    local key="$1"
+    local fingerprint="$2"
+    local name="$3"
+
+    [[ -r "$key" ]] ||
+        fail "Clé publique $name introuvable."
+
+    if ! printf '%s  %s\n' "$fingerprint" "$key" |
+        sha256sum --check --status; then
+
+        fail "Empreinte de la clé $name incorrecte."
+    fi
+
+    success "Empreinte de la clé $name conforme."
+}
+
+stage_packages() {
+    local package_count
+    local expected_count
+
+    expected_count=$(( ${#EXPECTED_PACKAGES[@]} + 1 ))
+
+    package_count=$(find "$TMP_DIR/rpms" \
+        -maxdepth 1 -type f -name '*.rpm' |
+        awk 'END { print NR }')
+
+    (( package_count == expected_count )) ||
+        fail "Nombre de RPM à préparer incorrect."
+
+    mkdir -p "$CACHE_DIR"
+
+    STAGE_DIR=$(mktemp -d "$CACHE_DIR/staging.XXXXXX")
+
+    mkdir -p "$STAGE_DIR/rpms"
+
+    cp -- "$TMP_DIR/rpms/"*.rpm \
+        "$STAGE_DIR/rpms/"
+
+    jq -n \
+        --arg fedora "$FEDORA" \
+        --arg architecture "$ARCH" \
+        --arg current_kernel "$CURRENT_KERNEL" \
+        --arg target_kernel "$LATEST_KERNEL" \
+        --arg kernel_evr "$LATEST_KERNEL_EVR" \
+        --arg driver_version "$AVAILABLE_DRIVER_VERSION" \
+        --arg kmod_evr "$AVAILABLE_KMOD_EVR" \
+        --arg image "$PINNED_IMAGE" \
+        --arg digest "$DIGEST" \
+        --argjson package_count "$package_count" \
+--argjson test_mode "$STAGE_TEST_MODE" \
+        '{
+            schema_version: 1,
+test_mode: ($test_mode == 1),
+            fedora: $fedora,
+            architecture: $architecture,
+            current_kernel: $current_kernel,
+            target_kernel: $target_kernel,
+            kernel_evr: $kernel_evr,
+            driver_version: $driver_version,
+            kmod_evr: $kmod_evr,
+            image: $image,
+            digest: $digest,
+            package_count: $package_count
+        }' > "$STAGE_DIR/manifest.json"
+
+    (
+        cd "$STAGE_DIR"
+        sha256sum manifest.json rpms/*.rpm > SHA256SUMS
+        sha256sum --check SHA256SUMS
+    ) || fail "Intégrité des fichiers préparés incorrecte."
+
+    success "$package_count RPM préparés."
+    info "Répertoire : $STAGE_DIR"
+}
+
+compare_evr() {
+    python3 - "$1" "$2" <<'PY'
+import sys
+import rpm
+
+def parse_evr(value):
+    epoch, remainder = value.split(":", 1)
+    version, release = remainder.rsplit("-", 1)
+    return epoch, version, release
+
+available = parse_evr(sys.argv[1])
+installed = parse_evr(sys.argv[2])
+
+print(rpm.labelCompare(available, installed))
+PY
+}
+
 trap cleanup EXIT
 trap 'fail "Erreur inattendue, ligne $LINENO."' ERR
 
-# Vérification des dépendances
+case "${1:-}" in
+    "")
+        ;;
+    --stage)
+        STAGE_MODE=1
+        ;;
+    --stage-test)
+        STAGE_TEST_MODE=1
+        ;;
+    --help|-h)
+        printf 'Usage: %s [--stage|--stage-test]\n' "${0##*/}"
+        printf '\n'
+        printf '  Sans argument : vérifier les mises à jour.\n'
+        printf '  --stage       : préparer une mise à jour disponible.\n'
+        printf '  --stage-test  : tester la préparation des RPM actuels.\n'
+        exit 0
+        ;;
+    *)
+        fail "Argument inconnu : $1"
+        ;;
+esac
+
+(( $# <= 1 )) ||
+    fail "Trop d'arguments."
+
+umask 077
+# ============================================================
+# Dépendances
+# ============================================================
+
 for cmd in rpm dnf skopeo jq podman mokutil \
-           modinfo uname tar awk sort grep; do
+           modinfo uname tar awk sort grep \
+           cosign sha256sum rpm2cpio cpio find \
+           mktemp mkdir rm python3 openssl zstd cat; do
+
     command -v "$cmd" >/dev/null 2>&1 ||
         fail "Commande manquante : $cmd"
 done
+
+python3 -c 'import rpm' >/dev/null 2>&1 ||
+    fail "Bindings Python RPM introuvables."
+
+[[ -x "$MODULE_VERIFIER" ]] ||
+    fail "Vérificateur de modules introuvable."
+
+# ============================================================
+# Informations système
+# ============================================================
+
+FEDORA=$(rpm -E '%fedora')
+ARCH=$(uname -m)
+CURRENT_KERNEL=$(uname -r)
+
+IMAGE="${REGISTRY}:main-${FEDORA}"
 
 [[ "$ARCH" == "x86_64" ]] ||
     fail "Architecture non prise en charge : $ARCH"
@@ -80,13 +284,15 @@ printf '========================================\n'
 printf '   Universal Blue NVIDIA Update Check\n'
 printf '========================================\n\n'
 
-# Informations système
 info "Fedora : $FEDORA"
 info "Architecture : $ARCH"
 info "Noyau actuel : $CURRENT_KERNEL"
 
+# ============================================================
 # Secure Boot
-printf '\n--- Secure Boot ---\n'
+# ============================================================
+
+section "Secure Boot"
 
 SB_STATE=$(mokutil --sb-state 2>&1) ||
     fail "Impossible de vérifier Secure Boot."
@@ -97,36 +303,52 @@ else
     fail "Secure Boot non activé."
 fi
 
-KEY_OK=0
+verify_key "$KEY" "$KEY_SHA256" "Universal Blue"
 
-if [[ -f "$KEY" ]] &&
-    mokutil --test-key "$KEY" >/dev/null 2>&1; then
+KEY_STATE=$(mokutil --test-key "$KEY" 2>/dev/null || true)
+
+if grep -Fxq "$KEY is already enrolled" <<< "$KEY_STATE"; then
     success "Certificat Universal Blue enregistré."
-    KEY_OK=1
 else
-    warn "Certificat Universal Blue absent ou non enregistré."
+    fail "Certificat Universal Blue non enregistré."
 fi
 
+# ============================================================
 # Pilote NVIDIA actuel
-printf '\n--- Pilote NVIDIA actuel ---\n'
+# ============================================================
+
+section "Pilote NVIDIA actuel"
 
 DRIVER_VERSION=$(modinfo -F version nvidia 2>/dev/null || true)
 DRIVER_SIGNER=$(modinfo -F signer nvidia 2>/dev/null || true)
 
-info "Version : ${DRIVER_VERSION:-inconnue}"
-info "Signataire : ${DRIVER_SIGNER:-inconnu}"
+LOADED_DRIVER_VERSION=""
+NVIDIA_OPERATIONAL=0
+
+if [[ -r /sys/module/nvidia/version ]]; then
+    LOADED_DRIVER_VERSION=$(cat /sys/module/nvidia/version)
+fi
+
+info "Version sur disque : ${DRIVER_VERSION:-inconnue}"
+info "Version chargée : ${LOADED_DRIVER_VERSION:-non chargé}"
+info "Signataire sur disque : ${DRIVER_SIGNER:-inconnu}"
 
 if command -v nvidia-smi >/dev/null 2>&1 &&
     nvidia-smi >/dev/null 2>&1; then
+
     success "Pilote NVIDIA opérationnel."
+    NVIDIA_OPERATIONAL=1
 else
     warn "Impossible de confirmer le fonctionnement de NVIDIA."
 fi
 
-# Recherche du dernier noyau Fedora
-printf '\n--- Dépôts Fedora ---\n'
+# ============================================================
+# Dernier noyau Fedora
+# ============================================================
 
-LATEST_KERNEL=$(dnf -q repoquery \
+section "Dépôts Fedora"
+
+LATEST_KERNEL_DATA=$(dnf -q repoquery \
     --refresh \
     --repo=fedora \
     --repo=updates \
@@ -134,29 +356,108 @@ LATEST_KERNEL=$(dnf -q repoquery \
     --available \
     --arch="$ARCH" \
     --latest-limit=1 \
-    --queryformat='%{version}-%{release}.%{arch}' \
+    --queryformat='%{epoch}:%{version}-%{release} %{arch}' \
     kernel-core) ||
     fail "Impossible de consulter les dépôts Fedora."
 
-LATEST_KERNEL=$(printf '%s\n' "$LATEST_KERNEL" |
+LATEST_KERNEL_DATA=$(printf '%s\n' "$LATEST_KERNEL_DATA" |
     awk 'NF' | sort -u)
 
-[[ -n "$LATEST_KERNEL" ]] ||
+[[ -n "$LATEST_KERNEL_DATA" ]] ||
     fail "Aucun noyau disponible."
 
-[[ "$LATEST_KERNEL" != *$'\n'* ]] ||
+[[ "$LATEST_KERNEL_DATA" != *$'\n'* ]] ||
     fail "Plusieurs noyaux candidats détectés."
+
+read -r LATEST_KERNEL_EVR LATEST_KERNEL_ARCH \
+    <<< "$LATEST_KERNEL_DATA"
+
+LATEST_KERNEL_EVR="${LATEST_KERNEL_EVR/#(none):/0:}"
+
+[[ "$LATEST_KERNEL_EVR" =~ ^[0-9]+: ]] ||
+    fail "Epoch du noyau Fedora invalide."
+
+[[ "$LATEST_KERNEL_ARCH" == "$ARCH" ]] ||
+    fail "Architecture du noyau Fedora incorrecte."
+
+LATEST_KERNEL="${LATEST_KERNEL_EVR#*:}.${LATEST_KERNEL_ARCH}"
 
 info "Dernier noyau Fedora : $LATEST_KERNEL"
 
-if [[ "$LATEST_KERNEL" == "$CURRENT_KERNEL" ]]; then
-    success "Le noyau utilisé est déjà le dernier disponible."
-else
-    info "Un noyau différent est disponible."
+# Comparaison avec le noyau actuellement utilisé
+CURRENT_KERNEL_EVR=$(rpm -q \
+    --qf '%{EPOCHNUM}:%{VERSION}-%{RELEASE}' \
+    "kernel-core-${CURRENT_KERNEL}") ||
+    fail "Métadonnées du noyau actuel introuvables."
+
+KERNEL_COMPARISON=$(compare_evr \
+    "$LATEST_KERNEL_EVR" "$CURRENT_KERNEL_EVR")
+
+case "$KERNEL_COMPARISON" in
+    0)
+        success "Le noyau utilisé est déjà le dernier disponible."
+        ;;
+    1)
+        info "Un noyau plus récent est disponible."
+        ;;
+    -1)
+        warn "Le noyau disponible est plus ancien que le noyau actuel."
+        exit "$EXIT_DOWNGRADE"
+        ;;
+    *)
+        fail "Résultat de comparaison RPM invalide."
+        ;;
+esac
+
+# ============================================================
+# Noyaux installés
+# ============================================================
+
+section "Noyaux installés"
+
+INSTALLED_KERNELS=$(rpm -q kernel-core \
+    --qf '%{EPOCHNUM}:%{VERSION}-%{RELEASE}.%{ARCH}\n')
+
+printf '%s\n' "$INSTALLED_KERNELS"
+
+KERNEL_COUNT=$(printf '%s\n' "$INSTALLED_KERNELS" |
+    awk 'NF { n++ } END { print n+0 }')
+
+info "$KERNEL_COUNT noyaux installés."
+
+if (( KERNEL_COUNT < 2 )); then
+    warn "Aucun noyau supplémentaire installé."
 fi
 
-# Consultation du registre Universal Blue
-printf '\n--- Universal Blue ---\n'
+TARGET_KERNEL_INSTALLED=0
+
+if rpm -q "kernel-core-${LATEST_KERNEL}" >/dev/null 2>&1; then
+    TARGET_KERNEL_INSTALLED=1
+    success "Le noyau cible est déjà installé."
+else
+    info "Le noyau cible doit être installé."
+fi
+
+# Refuser un candidat plus ancien qu'un noyau déjà installé
+while IFS= read -r installed_kernel; do
+
+    installed_evr="${installed_kernel%.*}"
+
+    comparison=$(compare_evr \
+        "$LATEST_KERNEL_EVR" "$installed_evr")
+
+    if [[ "$comparison" == "-1" ]]; then
+        warn "Un noyau installé est plus récent que le candidat Fedora."
+        exit "$EXIT_DOWNGRADE"
+    fi
+
+done <<< "$INSTALLED_KERNELS"
+
+# ============================================================
+# Registre Universal Blue
+# ============================================================
+
+section "Universal Blue"
 
 info "Image : $IMAGE"
 
@@ -173,12 +474,33 @@ DIGEST=$(jq -er '.Digest' <<< "$METADATA") ||
 
 info "Digest : $DIGEST"
 
-# Utilisation du digest immuable
 PINNED_IMAGE="${REGISTRY}@${DIGEST}"
+
+# ============================================================
+# Signature OCI
+# ============================================================
+
+section "Signature Universal Blue"
+
+verify_key "$COSIGN_KEY" "$COSIGN_KEY_SHA256" "Cosign"
+
+info "Vérification de la signature OCI..."
+
+cosign verify \
+    --key "$COSIGN_KEY" \
+    "$PINNED_IMAGE" >/dev/null ||
+    fail "Signature Universal Blue non vérifiée."
+
+success "Signature Universal Blue vérifiée."
+
+# ============================================================
+# Récupération de l'image
+# ============================================================
 
 TMP_DIR=$(mktemp -d)
 
-# Téléchargement sans exécuter l'image
+mkdir -p "$TMP_DIR/rpms"
+
 info "Récupération des paquets Universal Blue..."
 
 podman pull "$PINNED_IMAGE" ||
@@ -193,11 +515,17 @@ podman export "$CONTAINER" > "$TMP_DIR/image.tar" ||
 
 tar -tf "$TMP_DIR/image.tar" > "$TMP_DIR/files.txt"
 
-# Recherche des RPM
-printf '\n--- Compatibilité noyau / NVIDIA ---\n'
+# ============================================================
+# Compatibilité noyau / NVIDIA
+# ============================================================
+
+section "Compatibilité noyau / NVIDIA"
 
 KERNEL_FOUND=0
 NVIDIA_FOUND=0
+
+AVAILABLE_DRIVER_VERSION=""
+AVAILABLE_KMOD_EVR=""
 
 while IFS= read -r path; do
 
@@ -214,13 +542,10 @@ while IFS= read -r path; do
             tar -xOf "$TMP_DIR/image.tar" "$path" \
                 > "$TMP_DIR/module.rpm"
 
-            PROVIDES=$(rpm -qp --provides \
-                "$TMP_DIR/module.rpm")
-
             REQUIRES=$(rpm -qp --requires \
                 "$TMP_DIR/module.rpm")
 
-            if printf '%s\n%s\n' "$PROVIDES" "$REQUIRES" |
+            if printf '%s\n' "$REQUIRES" |
                 awk -v kernel="$LATEST_KERNEL" '
                     $1 == "kernel-uname-r" &&
                     $2 == "=" &&
@@ -228,10 +553,99 @@ while IFS= read -r path; do
                     END { exit !found }
                 '; then
 
+                (( NVIDIA_FOUND == 0 )) ||
+                    fail "Plusieurs modules NVIDIA candidats détectés."
+
                 success "Module NVIDIA correspondant :"
                 info "$filename"
 
-                NVIDIA_FOUND=1
+                KMOD_NAME=$(rpm -qp \
+                    --qf '%{NAME}' "$TMP_DIR/module.rpm")
+
+                KMOD_ARCH=$(rpm -qp \
+                    --qf '%{ARCH}' "$TMP_DIR/module.rpm")
+
+                [[ "$KMOD_NAME" == "kmod-nvidia" ]] ||
+                    fail "Nom du paquet kmod inattendu."
+
+                [[ "$KMOD_ARCH" == "$ARCH" ]] ||
+                    fail "Architecture du paquet kmod incorrecte."
+
+                AVAILABLE_DRIVER_VERSION=$(rpm -qp \
+                    --qf '%{VERSION}' "$TMP_DIR/module.rpm")
+
+                AVAILABLE_KMOD_EVR=$(rpm -qp \
+                    --qf '%{EPOCHNUM}:%{VERSION}-%{RELEASE}' \
+                    "$TMP_DIR/module.rpm")
+
+                # Intégrité du RPM, authentifié par l'image OCI
+                rpm -K --nosignature "$TMP_DIR/module.rpm" ||
+                    fail "Intégrité du paquet kmod invalide."
+
+                # Extraction sans installation
+                MODULE_DIR=$(mktemp -d "$TMP_DIR/modules.XXXXXX")
+
+                (
+                    cd "$MODULE_DIR"
+
+                    rpm2cpio "$TMP_DIR/module.rpm" |
+                        cpio -idm --quiet --no-absolute-filenames
+                ) || fail "Extraction des modules NVIDIA impossible."
+
+                find "$MODULE_DIR" -type f \
+                    \( -name '*.ko' \
+                    -o -name '*.ko.xz' \
+                    -o -name '*.ko.zst' \) \
+                    -print0 > "$TMP_DIR/modules.list"
+
+                mapfile -d '' -t MODULE_FILES \
+                    < "$TMP_DIR/modules.list"
+
+                (( ${#MODULE_FILES[@]} == ${#EXPECTED_MODULES[@]} )) ||
+                    fail "Nombre de modules NVIDIA inattendu."
+
+                info "Vérification des signatures des modules..."
+
+                "$MODULE_VERIFIER" "${MODULE_FILES[@]}" ||
+                    fail "Signature d'un module NVIDIA invalide."
+
+                success "Signatures des modules NVIDIA vérifiées."
+
+                for module in "${MODULE_FILES[@]}"; do
+
+                    MODULE_NAME=$(modinfo -F name "$module")
+                    MODULE_VERSION=$(modinfo -F version "$module")
+                    MODULE_VERMAGIC=$(modinfo -F vermagic "$module")
+
+                    MODULE_NAME="${MODULE_NAME//-/_}"
+
+                    [[ "$MODULE_VERSION" == "$AVAILABLE_DRIVER_VERSION" ]] ||
+                        fail "Version incorrecte : $MODULE_NAME"
+
+                    [[ "${MODULE_VERMAGIC%% *}" == "$LATEST_KERNEL" ]] ||
+                        fail "Noyau incompatible : $MODULE_NAME"
+
+                    [[ "${FOUND_MODULES[$MODULE_NAME]:-0}" == "0" ]] ||
+                        fail "Module NVIDIA dupliqué : $MODULE_NAME"
+
+                    FOUND_MODULES["$MODULE_NAME"]=1
+
+                done
+
+                for expected in "${EXPECTED_MODULES[@]}"; do
+
+                    [[ "${FOUND_MODULES[$expected]:-0}" == "1" ]] ||
+                        fail "Module NVIDIA manquant : $expected"
+
+                done
+
+                success "Les cinq modules NVIDIA attendus sont présents."
+success "Versions et vermagic des modules conformes."
+
+cp -- "$TMP_DIR/module.rpm" \
+    "$TMP_DIR/rpms/kmod-nvidia.rpm"
+
+NVIDIA_FOUND=1
             fi
             ;;
 
@@ -239,44 +653,444 @@ while IFS= read -r path; do
 
 done < "$TMP_DIR/files.txt"
 
-# Noyaux de secours
-printf '\n--- Noyaux de secours ---\n'
+(( KERNEL_FOUND == 1 )) ||
+    wait_update "Noyau correspondant absent chez Universal Blue."
 
-INSTALLED_KERNELS=$(rpm -q kernel-core)
+(( NVIDIA_FOUND == 1 )) ||
+    wait_update "Module NVIDIA compatible non confirmé."
 
-printf '%s\n' "$INSTALLED_KERNELS"
+info "Version NVIDIA disponible : $AVAILABLE_DRIVER_VERSION"
+info "EVR du module disponible : $AVAILABLE_KMOD_EVR"
 
-KERNEL_COUNT=$(printf '%s\n' "$INSTALLED_KERNELS" |
-    awk 'NF { n++ } END { print n+0 }')
+# ============================================================
+# Comparaison du paquet kmod
+# ============================================================
 
-if (( KERNEL_COUNT >= 2 )); then
-    success "$KERNEL_COUNT noyaux installés."
+section "Comparaison du module NVIDIA"
+
+KMOD_UPDATE=0
+KMOD_MISSING=0
+KMOD_DOWNGRADE=0
+TARGET_KMOD_INSTALLED=0
+
+if rpm -q kmod-nvidia >/dev/null 2>&1; then
+
+    INSTALLED_KMODS=$(rpm -q kmod-nvidia \
+        --qf '%{EPOCHNUM}:%{VERSION}-%{RELEASE} %{ARCH}\n')
+
+    while read -r installed_evr installed_arch; do
+
+        [[ "$installed_arch" == "$ARCH" ]] ||
+            fail "Architecture du module installé inattendue."
+
+        info "Module installé : $installed_evr"
+
+        comparison=$(compare_evr \
+            "$AVAILABLE_KMOD_EVR" "$installed_evr")
+
+        case "$comparison" in
+            -1)
+                KMOD_DOWNGRADE=1
+                warn "Rétrogradation du module NVIDIA détectée."
+                ;;
+            0|1)
+                ;;
+            *)
+                fail "Comparaison du module NVIDIA invalide."
+                ;;
+        esac
+
+    done <<< "$INSTALLED_KMODS"
+
 else
-    warn "Aucun noyau de secours supplémentaire."
+    KMOD_MISSING=1
+    warn "Paquet kmod-nvidia Universal Blue non installé."
 fi
 
+# Vérifier le paquet correspondant précisément au noyau cible
+INSTALLED_TARGET_KMODS=$(rpm -q --whatprovides \
+    "kmod-nvidia-${LATEST_KERNEL}" \
+    --qf '%{NAME} %{EPOCHNUM}:%{VERSION}-%{RELEASE} %{ARCH}\n' \
+    2>/dev/null || true)
+
+while read -r installed_name installed_evr installed_arch; do
+
+    [[ "$installed_name" == "kmod-nvidia" ]] || continue
+    [[ "$installed_arch" == "$ARCH" ]] || continue
+
+    comparison=$(compare_evr \
+        "$AVAILABLE_KMOD_EVR" "$installed_evr")
+
+    if [[ "$comparison" == "0" ]]; then
+        TARGET_KMOD_INSTALLED=1
+        break
+    fi
+
+done <<< "$INSTALLED_TARGET_KMODS"
+
+if (( TARGET_KMOD_INSTALLED == 1 )); then
+    success "Le module NVIDIA cible est déjà installé."
+else
+    KMOD_UPDATE=1
+    info "Le module NVIDIA cible doit être installé."
+fi
+
+# ============================================================
+# Signatures des RPM Negativo17
+# ============================================================
+
+section "Signature des paquets RPM"
+
+verify_key "$RPM_KEY" "$RPM_KEY_SHA256" "Negativo17"
+
+RPM_KEYRING="$TMP_DIR/rpm-keyring"
+
+mkdir -p "$RPM_KEYRING"
+
+# Pas de --initdb : RPM 6.1.0 refuse cette opération
+# sans privilèges sur cette configuration.
+rpm --dbpath "$RPM_KEYRING" --import "$RPM_KEY" ||
+    fail "Importation de la clé Negativo17 impossible."
+
+success "Base RPM temporaire initialisée."
+
+# ============================================================
+# Bibliothèques NVIDIA
+# ============================================================
+
+section "Bibliothèques NVIDIA"
+
+NVIDIA_PACKAGES_FOUND=0
+NVIDIA_PACKAGES_UP_TO_DATE=0
+NVIDIA_PACKAGES_UPGRADE=0
+NVIDIA_PACKAGES_DOWNGRADE=0
+NVIDIA_PACKAGES_MISSING=0
+
+EVR_FORMAT='%{EPOCHNUM}:%{VERSION}-%{RELEASE}'
+
+while IFS= read -r path; do
+
+    case "$path" in
+
+        rpms/nvidia/*.rpm)
+            tar -xOf "$TMP_DIR/image.tar" "$path" \
+                > "$TMP_DIR/nvidia-package.rpm"
+
+            # Signature et intégrité
+            if ! RPM_SIGNATURE=$(rpm --dbpath "$RPM_KEYRING" \
+                -Kv "$TMP_DIR/nvidia-package.rpm" 2>&1); then
+
+                printf '%s\n' "$RPM_SIGNATURE"
+                fail "Signature ou intégrité RPM invalide : $path"
+            fi
+
+            if ! grep -Eiq \
+                "signature.*${RPM_KEY_ID}: OK" \
+                <<< "$RPM_SIGNATURE"; then
+
+                printf '%s\n' "$RPM_SIGNATURE"
+                fail "Signature Negativo17 non confirmée : $path"
+            fi
+
+            # Métadonnées RPM
+            PACKAGE_NAME=$(rpm --dbpath "$RPM_KEYRING" \
+                -qp --qf '%{NAME}' \
+                "$TMP_DIR/nvidia-package.rpm")
+
+            PACKAGE_ARCH=$(rpm --dbpath "$RPM_KEYRING" \
+                -qp --qf '%{ARCH}' \
+                "$TMP_DIR/nvidia-package.rpm")
+
+            PACKAGE_VERSION=$(rpm --dbpath "$RPM_KEYRING" \
+                -qp --qf '%{VERSION}' \
+                "$TMP_DIR/nvidia-package.rpm")
+
+            AVAILABLE_PACKAGE_EVR=$(rpm --dbpath "$RPM_KEYRING" \
+                -qp --qf "$EVR_FORMAT" \
+                "$TMP_DIR/nvidia-package.rpm")
+
+            PACKAGE_ID="${PACKAGE_NAME}.${PACKAGE_ARCH}"
+
+            [[ "$PACKAGE_VERSION" == "$AVAILABLE_DRIVER_VERSION" ]] ||
+                fail "Version NVIDIA différente : $PACKAGE_ID"
+
+            [[ "${FOUND_PACKAGES[$PACKAGE_ID]:-0}" == "0" ]] ||
+                fail "Paquet NVIDIA dupliqué : $PACKAGE_ID"
+
+            FOUND_PACKAGES["$PACKAGE_ID"]=1
+
+            NVIDIA_PACKAGES_FOUND=$((NVIDIA_PACKAGES_FOUND + 1))
+
+            # Refuser les paquets inattendus
+            EXPECTED=0
+
+            for expected in "${EXPECTED_PACKAGES[@]}"; do
+                if [[ "$PACKAGE_ID" == "$expected" ]]; then
+                    EXPECTED=1
+                    break
+                fi
+            done
+
+            (( EXPECTED == 1 )) ||
+                fail "Paquet NVIDIA inattendu : $PACKAGE_ID"
+cp -- "$TMP_DIR/nvidia-package.rpm" \
+    "$TMP_DIR/rpms/${PACKAGE_ID}.rpm"
+
+            # Comparaison avec la version installée
+            if ! rpm -q "$PACKAGE_ID" >/dev/null 2>&1; then
+
+                warn "$PACKAGE_ID : non installé"
+
+                NVIDIA_PACKAGES_MISSING=$((NVIDIA_PACKAGES_MISSING + 1))
+
+                continue
+            fi
+
+            INSTALLED_PACKAGE_EVR=$(rpm -q \
+                --qf "${EVR_FORMAT}\n" \
+                "$PACKAGE_ID")
+
+            [[ "$INSTALLED_PACKAGE_EVR" != *$'\n'* ]] ||
+                fail "Plusieurs versions installées : $PACKAGE_ID"
+
+            COMPARISON=$(compare_evr \
+                "$AVAILABLE_PACKAGE_EVR" \
+                "$INSTALLED_PACKAGE_EVR")
+
+            case "$COMPARISON" in
+
+                0)
+                    success "$PACKAGE_ID : à jour, signature valide"
+
+                    NVIDIA_PACKAGES_UP_TO_DATE=$((NVIDIA_PACKAGES_UP_TO_DATE + 1))
+                    ;;
+
+                1)
+                    info "$PACKAGE_ID : mise à niveau disponible"
+                    info "  Installé : $INSTALLED_PACKAGE_EVR"
+                    info "  Disponible : $AVAILABLE_PACKAGE_EVR"
+
+                    NVIDIA_PACKAGES_UPGRADE=$((NVIDIA_PACKAGES_UPGRADE + 1))
+                    ;;
+
+                -1)
+                    warn "$PACKAGE_ID : rétrogradation détectée"
+                    info "  Installé : $INSTALLED_PACKAGE_EVR"
+                    info "  Disponible : $AVAILABLE_PACKAGE_EVR"
+
+                    NVIDIA_PACKAGES_DOWNGRADE=$((NVIDIA_PACKAGES_DOWNGRADE + 1))
+                    ;;
+
+                *)
+                    fail "Comparaison RPM invalide : $PACKAGE_ID"
+                    ;;
+
+            esac
+            ;;
+
+    esac
+
+done < "$TMP_DIR/files.txt"
+
+# Vérification exhaustive des paquets attendus
+for expected in "${EXPECTED_PACKAGES[@]}"; do
+
+    [[ "${FOUND_PACKAGES[$expected]:-0}" == "1" ]] ||
+        fail "Paquet NVIDIA manquant dans l'image : $expected"
+
+done
+
+(( NVIDIA_PACKAGES_FOUND == ${#EXPECTED_PACKAGES[@]} )) ||
+    fail "Nombre de paquets NVIDIA inattendu."
+
+success "Les ${#EXPECTED_PACKAGES[@]} paquets NVIDIA attendus sont présents."
+success "Signatures des paquets RPM NVIDIA vérifiées."
+success "Versions des modules et bibliothèques cohérentes."
+
+# ============================================================
+# SELinux
+# ============================================================
+
+section "SELinux"
+
+SELINUX_PACKAGE_MISSING=0
+
+if rpm -q selinux-policy-targeted >/dev/null 2>&1; then
+
+    if rpm -q nvidia-driver-selinux >/dev/null 2>&1; then
+
+        SELINUX_PACKAGE=$(rpm -q nvidia-driver-selinux)
+
+        success "Paquet SELinux NVIDIA installé."
+        info "$SELINUX_PACKAGE"
+
+    else
+        SELINUX_PACKAGE_MISSING=1
+        warn "Paquet nvidia-driver-selinux manquant."
+    fi
+
+else
+    info "Politique SELinux targeted non installée."
+fi
+
+if command -v getenforce >/dev/null 2>&1; then
+    info "État SELinux : $(getenforce)"
+fi
+
+# ============================================================
+# Résumé
+# ============================================================
+
+section "Résumé"
+
+info "Noyau actuel : $CURRENT_KERNEL"
+info "Noyau disponible : $LATEST_KERNEL"
+
+info "NVIDIA sur disque : ${DRIVER_VERSION:-inconnu}"
+info "NVIDIA chargé : ${LOADED_DRIVER_VERSION:-non chargé}"
+info "NVIDIA disponible : $AVAILABLE_DRIVER_VERSION"
+
+printf '\n'
+
+info "Paquets NVIDIA vérifiés : $NVIDIA_PACKAGES_FOUND"
+info "Paquets à jour : $NVIDIA_PACKAGES_UP_TO_DATE"
+info "Mises à niveau : $NVIDIA_PACKAGES_UPGRADE"
+info "Rétrogradations : $NVIDIA_PACKAGES_DOWNGRADE"
+info "Paquets non installés : $NVIDIA_PACKAGES_MISSING"
+
+# ============================================================
 # Verdict
+# ============================================================
+
 printf '\n========================================\n'
 
-if (( KERNEL_FOUND == 0 )); then
-    wait_update "Noyau correspondant absent chez Universal Blue."
+# Priorité 1 : aucune rétrogradation autorisée
+if (( KMOD_DOWNGRADE == 1 ||
+      NVIDIA_PACKAGES_DOWNGRADE > 0 )); then
+
+    warn "Rétrogradation détectée."
+    warn "Installation déconseillée."
+
+    printf '========================================\n'
+
+    exit "$EXIT_DOWNGRADE"
 fi
 
-if (( NVIDIA_FOUND == 0 )); then
-    wait_update "Module NVIDIA compatible non confirmé."
+# Priorité 2 : installation incomplète
+if (( KMOD_MISSING == 1 ||
+      NVIDIA_PACKAGES_MISSING > 0 ||
+      SELINUX_PACKAGE_MISSING == 1 )); then
+
+    fail "Installation NVIDIA incomplète. Vérification manuelle nécessaire."
 fi
 
-if (( KEY_OK == 0 )); then
-    warn "Certificat Universal Blue non détecté."
-    warn "Migration ou configuration Secure Boot à vérifier."
+# Priorité 3 : mise à jour candidate
+if (( TARGET_KERNEL_INSTALLED == 0 ||
+      KMOD_UPDATE == 1 ||
+      NVIDIA_PACKAGES_UPGRADE > 0 )); then
+
+    success "Mise à jour candidate disponible."
+    success "Signatures et compatibilité des modules vérifiées."
+
+if (( STAGE_MODE == 1 || STAGE_TEST_MODE == 1 )); then
+    section "Préparation des paquets"
+    stage_packages
 fi
 
-success "Compilation NVIDIA correspondante disponible."
+    warn "Transaction DNF non vérifiée."
+    warn "Installation non autorisée automatiquement."
 
-warn "Compatibilité des RPM détectée uniquement."
-warn "Signature cryptographique et transaction DNF non vérifiées."
-warn "Installation non autorisée automatiquement."
+    printf '========================================\n'
 
+    exit "$EXIT_UPDATE"
+fi
+
+# Vérifier les principaux composants du noyau cible
+for package in kernel kernel-core kernel-modules-core kernel-modules; do
+
+    rpm -q "${package}-${LATEST_KERNEL}" >/dev/null 2>&1 ||
+        fail "Installation du noyau cible incomplète : $package"
+
+done
+
+# Vérifier le module installé sur disque pour le noyau cible
+TARGET_DRIVER_VERSION=$(modinfo \
+    -k "$LATEST_KERNEL" -F version nvidia 2>/dev/null || true)
+
+TARGET_DRIVER_SIGNER=$(modinfo \
+    -k "$LATEST_KERNEL" -F signer nvidia 2>/dev/null || true)
+
+[[ "$TARGET_DRIVER_VERSION" == "$AVAILABLE_DRIVER_VERSION" ]] ||
+    fail "Version du module NVIDIA cible sur disque incorrecte."
+
+[[ "$TARGET_DRIVER_SIGNER" == "ublue kernel" ]] ||
+    fail "Signataire du module NVIDIA cible inattendu."
+
+# Vérification cryptographique des modules installés sur disque
+INSTALLED_MODULE_FILES=()
+
+for module in "${EXPECTED_MODULES[@]}"; do
+
+    module_path=$(modinfo \
+        -k "$LATEST_KERNEL" -F filename "$module" 2>/dev/null) ||
+        fail "Module installé introuvable : $module"
+
+    [[ -f "$module_path" ]] ||
+        fail "Fichier de module introuvable : $module_path"
+
+    INSTALLED_MODULE_FILES+=("$module_path")
+
+done
+
+"$MODULE_VERIFIER" "${INSTALLED_MODULE_FILES[@]}" ||
+    fail "Signature d'un module installé invalide."
+
+success "Signatures des modules installés vérifiées."
+
+# Priorité 4 : redémarrage nécessaire
+if [[ "$CURRENT_KERNEL" != "$LATEST_KERNEL" ]]; then
+
+    success "Noyau et pilote cibles déjà installés."
+    warn "Redémarrage sur le nouveau noyau nécessaire."
+
+    printf '========================================\n'
+
+    exit "$EXIT_REBOOT"
+fi
+
+if [[ -n "$LOADED_DRIVER_VERSION" &&
+      "$LOADED_DRIVER_VERSION" != "$TARGET_DRIVER_VERSION" ]]; then
+
+    warn "Le module chargé diffère du module installé."
+    warn "Redémarrage nécessaire."
+
+    printf '========================================\n'
+
+    exit "$EXIT_REBOOT"
+fi
+
+# Priorité 5 : vérifier le fonctionnement réel
+[[ -n "$LOADED_DRIVER_VERSION" ]] ||
+    fail "Module NVIDIA non chargé."
+
+(( NVIDIA_OPERATIONAL == 1 )) ||
+    fail "Le pilote NVIDIA n'est pas opérationnel."
+
+# Priorité 6 : système à jour
+success "Le noyau Fedora est à jour."
+success "Le pilote NVIDIA Universal Blue est à jour."
+success "Toutes les bibliothèques attendues sont à jour."
+success "Le pilote NVIDIA chargé est opérationnel."
+success "Aucune mise à jour nécessaire."
+if (( STAGE_TEST_MODE == 1 )); then
+    section "Test de préparation des paquets"
+
+    warn "Mode test : aucune installation ne sera effectuée."
+
+    stage_packages
+
+    success "Test de préparation terminé."
+fi
 printf '========================================\n'
 
-exit 3
+exit "$EXIT_UP_TO_DATE"

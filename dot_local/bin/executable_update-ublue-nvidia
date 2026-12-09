@@ -1,0 +1,666 @@
+#!/usr/bin/python3 -I
+"""Maintenance Fedora 45 / Universal Blue NVIDIA, sans installation par défaut."""
+import argparse
+import contextlib
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+import tomllib
+
+import libdnf5 as dnf
+import rpm
+
+REGISTRY = "ghcr.io/ublue-os/akmods-nvidia-open"
+TRUST = Path("/etc/pki/ublue")
+KEYS = {
+    "cosign.pub": "af78ecfda6eb21c35195af3739341715e9cfc3f2f5911dd9c10b0670547bf6e8",
+    "public_key.der": "4e5c68474cb133fd8984d9599762cece9100c3e6cd8a9709aeaabd85dd9e70d1",
+    "RPM-GPG-KEY-slaanesh": "cd037a2d00bd3126e808d53921e28ca7bafabc1834abd675d4ad4b5b4d850f49",
+}
+FEDORA_KEY = Path("/usr/share/distribution-gpg-keys/fedora/RPM-GPG-KEY-fedora-45-primary")
+LOCKS = Path("/etc/dnf/versionlock.toml")
+STATE = Path("/var/lib/ublue-nvidia")
+BOOT = Path("/boot")
+BLS = BOOT / "loader/entries"
+HERE = Path(__file__).resolve().parent
+MODULES = {"nvidia", "nvidia_drm", "nvidia_modeset", "nvidia_uvm", "nvidia_peermem"}
+KERNELS = {"kernel", "kernel-core", "kernel-modules", "kernel-modules-core",
+           "kernel-modules-extra", "kernel-devel", "kernel-devel-matched"}
+NVIDIA = set("""
+libnvidia-fbc.i686 libnvidia-fbc.x86_64 nvidia-driver.x86_64
+nvidia-driver-common.i686 nvidia-driver-common.x86_64 nvidia-driver-cuda.x86_64
+nvidia-driver-cuda-libs.i686 nvidia-driver-cuda-libs.x86_64
+nvidia-driver-libs.i686 nvidia-driver-libs.x86_64 nvidia-kmod-common.noarch
+nvidia-libXNVCtrl.x86_64 nvidia-modprobe.x86_64 nvidia-persistenced.x86_64
+nvidia-settings.x86_64 nvidia-xconfig.x86_64 xorg-x11-nvidia.x86_64
+""".split())
+QF = "%{NAME} %{EPOCHNUM}:%{VERSION}-%{RELEASE} %{ARCH}\n"
+TOKEN = r"[A-Za-z0-9._+~-]+"
+DIGEST = r"sha256:[a-f0-9]{64}"
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def run(*args, capture=True, **kwargs):
+    return subprocess.run(args, check=True, text=True, stdout=subprocess.PIPE if capture else None,
+                          **kwargs).stdout
+
+
+def sha(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def read_stage(source, work):
+    # Copie bornée, sans suivre les liens ni ouvrir des périphériques ou des tubes.
+    dest = work / "staging"
+    (dest / "rpms").mkdir(parents=True)
+    with contextlib.ExitStack() as stack:
+        def open_dir(path, parent=None):
+            fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+            stack.callback(os.close, fd)
+            return fd
+
+        def copy(parent, name, target, limit):
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+            with os.fdopen(fd, "rb") as stream:
+                info = os.fstat(stream.fileno())
+                require(stat.S_ISREG(info.st_mode) and 0 < info.st_size <= limit,
+                        f"Fichier de staging invalide : {name}")
+                with target.open("xb") as output:
+                    remaining = info.st_size
+                    while remaining:
+                        block = stream.read(min(remaining, 1024 * 1024))
+                        require(block, f"Fichier tronqué : {name}")
+                        output.write(block)
+                        remaining -= len(block)
+                    require(not stream.read(1), f"Fichier agrandi : {name}")
+
+        root = open_dir(source)
+        rpms = open_dir("rpms", root)
+        names = set(os.listdir(rpms))
+        expected = {name + ".rpm" for name in NVIDIA} | {"kmod-nvidia.rpm"}
+        require(names == expected, "Inventaire des 18 RPM inattendu")
+        for name in ("manifest.json", "SHA256SUMS"):
+            copy(root, name, dest / name, 65536)
+        for name in sorted(names):
+            copy(rpms, name, dest / "rpms" / name, 512 * 1024**2)
+
+    files = {"manifest.json"} | {f"rpms/{name}" for name in names}
+    computed = {f"{sha(dest / name)}  {name}" for name in files}
+    sums = (dest / "SHA256SUMS").read_text().splitlines()
+    require(len(sums) == len(files) and set(sums) == computed, "SHA256SUMS incorrect")
+    manifest = json.loads((dest / "manifest.json").read_text())
+    require(manifest["schema_version"] == 1 and type(manifest["test_mode"]) is bool
+            and manifest["package_count"] == len(names)
+            and manifest["fedora"] == "45" and manifest["architecture"] == "x86_64",
+            "Manifeste incompatible")
+    current = os.uname().release
+    require(manifest["current_kernel"] == current, "Staging d’un autre noyau démarré")
+    require(re.fullmatch(rf"{TOKEN}\.fc45\.x86_64", current), "Noyau Fedora 45 attendu")
+    evr = manifest["kernel_evr"]
+    require(re.fullmatch(rf"0:{TOKEN}\.fc45", evr)
+            and manifest["target_kernel"] == evr[2:] + ".x86_64", "Noyau cible invalide")
+    require(rpm.labelCompare(label(evr), label("0:" + current.removesuffix(".x86_64"))) >= 0,
+            "Rétrogradation du noyau refusée")
+    require(re.fullmatch(DIGEST, manifest["digest"])
+            and manifest["image"] == f"{REGISTRY}@{manifest['digest']}", "Image OCI invalide")
+    require(re.fullmatch(r"[0-9]+(?:\.[0-9]+)+", manifest["driver_version"]),
+            "Version NVIDIA invalide")
+    return manifest, sorted((dest / "rpms").glob("*.rpm"))
+
+
+def stage_online(test, work):
+    cache = work / "cache"
+    env = dict(os.environ, XDG_CACHE_HOME=str(cache))
+    result = subprocess.run([HERE / "check-ublue-nvidia", "--stage-test" if test else "--stage"],
+                            env=env).returncode
+    stages = list((cache / "ublue-nvidia").glob("staging.*"))
+    if result == 0 and not stages and not test:
+        return None
+    require(result in ({0, 3} if test else {3}) and len(stages) == 1,
+            f"Préparation interrompue (code check-ublue-nvidia : {result})")
+    return stages[0]
+
+
+def verify_platform():
+    require(run("rpm", "-E", "%fedora").strip() == "45"
+            and os.uname().machine == "x86_64", "Fedora 45 x86_64 requis")
+    for name, fingerprint in KEYS.items():
+        require(sha(TRUST / name) == fingerprint, f"Empreinte incorrecte : {name}")
+    require("SecureBoot enabled" in run("mokutil", "--sb-state"), "Secure Boot inactif")
+    cert = TRUST / "public_key.der"
+    mok = subprocess.run(["mokutil", "--test-key", cert], text=True, capture_output=True)
+    require(f"{cert} is already enrolled" in mok.stdout.splitlines(),
+            "Certificat Universal Blue absent des clés MOK")
+    require(run("getenforce").strip() == "Enforcing", "SELinux doit être Enforcing dans cet environnement")
+
+
+def authenticate_oci(manifest, paths, work, apply):
+    cosign = HERE / "cosign"
+    if not cosign.is_file():
+        cosign = "cosign"
+    if apply:
+        current = run("skopeo", "inspect", "--format", "{{.Digest}}",
+                      f"docker://{REGISTRY}:main-45").strip()
+        require(current == manifest["digest"], "Le tag main-45 a changé. Refaire la préparation.")
+    run(cosign, "verify", "--key", TRUST / "cosign.pub", manifest["image"],
+        env=dict(os.environ, TUF_ROOT=str(work / "tuf")))
+    # Copie par digest. Vérifie également les octets du manifeste et de chaque
+    # couche lue avant d'utiliser leur contenu comme preuve d'origine.
+    reference = manifest["image"]
+    digest = manifest["digest"]
+    raw = subprocess.check_output(["skopeo", "inspect", "--raw", f"docker://{reference}"])
+    require("sha256:" + hashlib.sha256(raw).hexdigest() == digest, "Digest OCI inattendu")
+    descriptor = json.loads(raw)
+    if "manifests" in descriptor:
+        candidates = [m["digest"] for m in descriptor["manifests"]
+                      if m.get("platform", {}).get("architecture") == "amd64"
+                      and m["platform"].get("os") == "linux"]
+        require(len(candidates) == 1 and re.fullmatch(DIGEST, candidates[0]),
+                "Manifeste linux/amd64 ambigu ou absent")
+        digest = candidates[0]
+        reference = f"{REGISTRY}@{digest}"
+    image = work / "image"
+    image.mkdir()
+    run("skopeo", "copy", "--preserve-digests", f"docker://{reference}",
+        f"dir:{image}", capture=False)
+    index = image / "manifest.json"
+    require("sha256:" + sha(index) == digest, "Manifeste OCI copié différent")
+    wanted = {sha(path): path.stat().st_size for path in paths}
+    for layer in reversed(json.loads(index.read_text())["layers"]):
+        digest = layer["digest"]
+        require(re.fullmatch(DIGEST, digest), "Digest de couche invalide")
+        blob = image / digest[7:]
+        require("sha256:" + sha(blob) == digest, "Couche OCI altérée")
+        with tarfile.open(blob, "r|*") as archive:
+            for member in archive:
+                if (member.isfile() and member.name.endswith(".rpm") and member.size in wanted.values()):
+                    stream = archive.extractfile(member)
+                    checksum = hashlib.sha256()
+                    while block := stream.read(1024 * 1024):
+                        checksum.update(block)
+                    wanted.pop(checksum.hexdigest(), None)
+                    if not wanted:
+                        return
+    raise ValueError("Des RPM sont absents des couches OCI signées")
+
+
+def rpm_db(work, name, key):
+    db = work / name
+    db.mkdir()
+    run("rpm", "--dbpath", db, "--import", key)
+    return db
+
+
+def signed_rpm(path, db, key_id=None):
+    report = run("rpm", "--dbpath", db, "-Kv", path)
+    signatures = [line for line in report.splitlines()
+                  if re.search(r"signature.*: OK\s*$", line, re.I)]
+    require(signatures and (key_id is None or any(key_id in s.lower() for s in signatures)),
+            f"Signature RPM absente ou non approuvée : {path.name}")
+
+
+def identity(path):
+    # La confiance du contenu a été établie dans un trousseau isolé.
+    return tuple(run("rpm", "-qp", "--nosignature", "--qf", QF, path).split())
+
+
+def verify_modules(paths, manifest):
+    expected = manifest["target_kernel"], manifest["driver_version"]
+    names = set()
+    for path in paths:
+        name = run("modinfo", "-F", "name", path).strip().replace("-", "_")
+        require(name not in names, f"Module dupliqué : {name}")
+        names.add(name)
+        kernel = run("modinfo", "-F", "vermagic", path).split()[0]
+        version = run("modinfo", "-F", "version", path).strip()
+        require((kernel, version) == expected, f"Module incompatible : {path}")
+    require(names == MODULES, "Inventaire de modules NVIDIA incorrect")
+    run(HERE / "verify-ublue-module", *paths, capture=False)
+
+
+def verify_bundle(manifest, paths, work, apply):
+    kmod = paths[0]
+    require(kmod.name == "kmod-nvidia.rpm", "RPM kmod manquant")
+    authenticate_oci(manifest, paths, work, apply)
+    run("rpm", "-K", "--nosignature", kmod)
+    require(identity(kmod) == ("kmod-nvidia", manifest["kmod_evr"], "x86_64")
+            and manifest["kmod_evr"].split(":", 1)[1].rsplit("-", 1)[0] == manifest["driver_version"]
+            and f"kernel-uname-r = {manifest['target_kernel']}" in
+            run("rpm", "-qp", "--requires", kmod).splitlines(), "Métadonnées kmod incompatibles")
+    db = rpm_db(work, "negativo17", TRUST / "RPM-GPG-KEY-slaanesh")
+    for path in paths[1:]:
+        signed_rpm(path, db, "97f3008993e8909b")
+        name, evr, arch = identity(path)
+        require(f"{name}.{arch}.rpm" == path.name and
+                evr.split(":", 1)[1].rsplit("-", 1)[0] == manifest["driver_version"],
+                f"RPM NVIDIA incompatible : {path.name}")
+
+    # Ne matérialise que les cinq fichiers réguliers, sans suivre les liens RPM.
+    archive_path = work / "modules.tar"
+    with kmod.open("rb") as source, archive_path.open("xb") as output:
+        subprocess.run(["rpm2archive", "--nocompression", "-"], stdin=source,
+                       stdout=output, check=True)
+    prefix = f"lib/modules/{manifest['target_kernel']}/extra/nvidia/"
+    modules = []
+    with tarfile.open(archive_path) as archive:
+        for member in archive:
+            relative = member.name.removeprefix("./").removeprefix("/")
+            if (member.isfile() and relative.startswith(prefix) and
+                    re.fullmatch(r"nvidia[\w-]*\.ko(?:\.xz|\.zst)?", relative.removeprefix(prefix))):
+                output = work / Path(relative).name
+                with archive.extractfile(member) as source, output.open("xb") as stream:
+                    shutil.copyfileobj(source, stream)
+                modules.append(output)
+    verify_modules(modules, manifest)
+
+
+def kernel_packages(manifest, work):
+    target = manifest["target_kernel"]
+    search = {"kernel", "kernel-core", "kernel-modules", "kernel-modules-core"}
+    # Préserve aussi les variantes déjà utilisées pour le noyau actif.
+    for name in KERNELS - search:
+        if subprocess.run(["rpm", "-q", f"{name}-{os.uname().release}"],
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+            search.add(name)
+    missing = {name for name in search if subprocess.run(
+        ["rpm", "-q", f"{name}-{target}"], stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL).returncode}
+    if not missing:
+        return []
+    dest = work / "fedora"
+    dest.mkdir()
+    run("dnf5", "--repo=fedora,updates", "--setopt=disable_excludes=*",
+        f"--setopt=cachedir={work / 'cache-dnf'}", f"--setopt=logdir={work}",
+        "download", f"--destdir={dest}", *(f"{name}-{target}" for name in sorted(missing)),
+        capture=False)
+    paths = sorted(dest.glob("*.rpm"))
+    db = rpm_db(work, "fedora-keyring", FEDORA_KEY)
+    found = set()
+    for path in paths:
+        signed_rpm(path, db)
+        name, evr, arch = identity(path)
+        require(name in missing and name not in found and evr == manifest["kernel_evr"]
+                and arch == "x86_64", f"RPM Fedora inattendu : {path}")
+        found.add(name)
+    require(found == missing, "Paquets de noyau manquants")
+    return paths
+
+
+def installed():
+    rows = run("rpm", "-qa", "--qf", QF).splitlines()
+    return {tuple(row.split()) for row in rows}
+
+
+def label(evr):
+    epoch, rest = evr.split(":", 1)
+    return (epoch, *rest.rsplit("-", 1))
+
+
+def approve_plan(items, inputs, before, reinstall=None):
+    action = dnf.transaction
+    inward = {action.TransactionItemAction_INSTALL, action.TransactionItemAction_UPGRADE,
+              action.TransactionItemAction_REINSTALL}
+    replaced = action.TransactionItemAction_REPLACED
+    new = {item for kind, item in items if kind in inward}
+    require(new <= inputs, "DNF propose des RPM qui ne font pas partie du lot vérifié")
+    require(inputs - before <= new and (reinstall is None or reinstall in new),
+            "DNF n’installe pas tous les RPM attendus")
+    for kind, (name, evr, arch) in items:
+        item = (name, evr, arch)
+        if kind == action.TransactionItemAction_INSTALL:
+            continue
+        if kind == action.TransactionItemAction_REINSTALL or (kind == replaced and item == reinstall):
+            require(item == reinstall and item in new, "Réinstallation non prévue")
+            continue
+        require(name not in KERNELS - {"kernel-devel-matched"}
+                and kind in {action.TransactionItemAction_UPGRADE, replaced},
+                f"Action DNF refusée : {kind} {name} {evr}.{arch}")
+        if kind == replaced:
+            require(any(n == name and a == arch and rpm.labelCompare(label(v), label(evr)) > 0
+                        for n, v, a in new), f"Remplacement sans mise à niveau : {name}.{arch}")
+
+
+def resolve(paths, before, work, apply=False, target=None):
+    base = dnf.base.Base()
+    base.load_config()
+    config = base.get_config()
+    config.logdir = str(work)
+    config.cachedir = str(work / "dnf")
+    config.system_cachedir = str(work / "dnf")
+    config.installonly_limit = 0
+    config.install_weak_deps = False
+    config.disable_excludes = ["*"]
+    config.plugins = False
+    # Le kmod générique est unsigned. Tous les entrants sont authentifiés
+    # séparément; le solveur travaille exclusivement avec ces fichiers locaux.
+    config.localpkg_gpgcheck = False
+    base.setup()
+    if apply:
+        require(base.lock_system_repo(dnf.utils.LockAccess_WRITE, dnf.utils.LockBlocking_NON_BLOCKING),
+                "Une autre transaction DNF est en cours")
+        require(installed() == before, "RPMDB modifiée depuis la préparation")
+    base.get_repo_sack().load_repos(dnf.repo.Repo.Type_SYSTEM)
+    goal = dnf.base.Goal(base)
+    goal.set_allow_erasing(False)
+    reinstall = None
+    inputs = {identity(path) for path in paths}
+    for path in paths:
+        if path.name == "kmod-nvidia.rpm" and target:
+            kmod = next(item for item in inputs if item[0] == "kmod-nvidia")
+            if kmod in before:
+                provided = run("rpm", "-q", "--provides", f"kmod-nvidia-{kmod[1].split(':', 1)[1]}.x86_64")
+                if not any(row.partition(" ")[0] == f"kmod-nvidia-{target}" for row in provided.splitlines()):
+                    reinstall = kmod
+                    goal.add_reinstall(str(path))
+                    continue
+        goal.add_install(str(path))
+    tx = goal.resolve()
+    require(not tx.get_problems(), "\n".join(tx.get_resolve_logs_as_strings()) or "Échec DNF")
+    items = []
+    for entry in tx.get_transaction_packages():
+        pkg = entry.get_package()
+        item = (pkg.get_name(), f"{pkg.get_epoch() or '0'}:{pkg.get_version()}-{pkg.get_release()}",
+                pkg.get_arch())
+        items.append((entry.get_action(), item))
+    approve_plan(items, inputs, before, reinstall)
+    return base, tx, items
+
+
+def updated_locks(original, inputs):
+    model = tomllib.loads(original)
+    require(model.get("version") == "1.0", "Format versionlock inattendu")
+    wanted = {}
+    for name, evr, _ in inputs:
+        wanted.setdefault(name, set()).add(evr.removeprefix("0:"))
+
+    header, *blocks = re.split(r"(?m)(?=^\[\[packages\]\]\s*$)", original)
+    require(len(blocks) == len(model.get("packages", [])), "Blocs versionlock non reconnus")
+    result = [header]
+    for block, entry in zip(blocks, model.get("packages", []), strict=True):
+        name = entry["name"]
+        if name in wanted:
+            conditions = entry["conditions"]
+            require(len(conditions) == 1 and conditions[0]["key"] == "evr"
+                    and conditions[0]["comparator"] == "=", f"Verrou complexe : {name}")
+            if name not in KERNELS:
+                continue
+            wanted[name].discard(conditions[0]["value"].removeprefix("0:"))
+        result.append(block)
+    for name, evrs in sorted(wanted.items()):
+        for evr in sorted(evrs):
+            result.append(f'\n[[packages]]\nname = "{name}"\n'
+                          f'[[packages.conditions]]\nkey = "evr"\ncomparator = "="\nvalue = "{evr}"\n')
+    content = "\n".join(result)
+    tomllib.loads(content)
+    return content
+
+
+def atomic_write(path, data, mode):
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as handle:
+        temp = Path(handle.name)
+        try:
+            os.fchmod(handle.fileno(), mode)
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+            os.replace(temp, path)
+        finally:
+            temp.unlink(missing_ok=True)
+    run("restorecon", path)
+    fd = os.open(path.parent, os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def bls_fields(path):
+    fields = {}
+    for line in path.read_text().splitlines():
+        if line.strip() and not line.startswith("#"):
+            key, _, value = line.partition(" ")
+            fields.setdefault(key, []).append(value.strip())
+    return fields
+
+
+def boot_state(target):
+    require(run("findmnt", "-nro", "FSTYPE", "--mountpoint", "/").strip() == "btrfs",
+            "Racine Btrfs requise")
+    require(run("findmnt", "-nro", "FSTYPE", "--mountpoint", BOOT).strip() == "ext4",
+            "/boot ext4 séparé requis")
+    rescue = BLS / "ublue-rescue.conf"
+    fields = bls_fields(rescue)
+    require("rootflags=subvol=root-ublue-rescue" in fields["options"][0].split(),
+            "Sous-volume de secours BLS différent")
+    running_args = Path("/proc/cmdline").read_text().split()
+    root, = [arg for arg in running_args if arg.startswith("root=UUID=")]
+    require(root in fields["options"][0].split(), "UUID du secours différent")
+    subvolumes = run("btrfs", "subvolume", "list", "/").splitlines()
+    require(any(line.endswith(" path root-ublue-rescue") for line in subvolumes),
+            "Sous-volume root-ublue-rescue absent")
+    for key in ("linux", "initrd"):
+        ref = fields[key][0].split()[0]
+        require(ref.startswith("/ublue-rescue/") and (BOOT / ref[1:]).is_file(),
+                f"Fichier de secours absent : {ref}")
+
+    release = os.uname().release
+    active = [p for p in BLS.glob("*.conf")
+              if bls_fields(p).get("linux") == [f"/vmlinuz-{release}"]]
+    require(len(active) == 1, "Entrée BLS du noyau actif ambiguë")
+    require("rootflags=subvol=root" in running_args, "Démarrer sur le système principal")
+    options, = bls_fields(active[0])["options"]
+    roots = {arg for arg in options.split()
+             if arg.startswith(("root=", "rootflags=", "rd.luks.uuid="))}
+    require(root in roots and "rootflags=subvol=root" in roots,
+            "Sélecteur de racine active inattendu")
+    protected = set(BLS.glob("*.conf")) | set((BOOT / "ublue-rescue").iterdir())
+    protected.update(p for p in BOOT.iterdir() if p.is_file() and not p.is_symlink())
+    protected.discard(BOOT / f"initramfs-{target}.img")
+    return {p: sha(p) for p in protected}, options, roots
+
+
+def verify_boot(target, saved, options, roots, configure=False):
+    for path, digest in saved.items():
+        require(path.is_file() and sha(path) == digest, f"Fichier de démarrage modifié : {path}")
+    match = [p for p in BLS.glob("*.conf")
+             if bls_fields(p).get("linux") == [f"/vmlinuz-{target}"]]
+    require(len(match) == 1, "Entrée BLS cible manquante ou ambiguë")
+    entry = match[0]
+    fields = bls_fields(entry)
+    if configure and entry not in saved and fields["options"] != [options]:
+        edited, count = re.subn(r"(?m)^options[ \t]+.*$", lambda _: f"options {options}",
+                                 entry.read_text())
+        require(count == 1, "Impossible de reprendre les options du noyau actif")
+        atomic_write(entry, edited.encode(), stat.S_IMODE(entry.stat().st_mode))
+        fields = bls_fields(entry)
+    require(fields["options"] == [options], "Options BLS différentes de l’entrée de référence")
+    args = options.split()
+    actual = {arg for arg in args if arg.startswith(("root=", "rootflags=", "rd.luks.uuid="))}
+    require(actual == roots and not any(
+        set(arg.partition("=")[2].replace("-", "_").split(",")) & MODULES for arg in args
+        if arg.startswith(("module_blacklist=", "modprobe.blacklist=", "rd.driver.blacklist="))),
+        "Entrée cible avec racine différente ou blocage NVIDIA")
+    initrd = f"/initramfs-{target}.img"
+    require(any(initrd in value.split() for value in fields["initrd"])
+            and (BOOT / initrd[1:]).stat().st_size > 0
+            and (BOOT / f"vmlinuz-{target}").stat().st_size > 0,
+            "Fichiers de démarrage cible absents")
+
+
+def disk_modules(manifest):
+    paths = [Path(run("modinfo", "-k", manifest["target_kernel"], "-n", name).strip())
+             for name in sorted(MODULES)]
+    verify_modules(paths, manifest)
+
+
+def backup(original, target):
+    require(shutil.disk_usage(BOOT).free >= 512 * 1024**2, "Moins de 512 Mio libres dans /boot")
+    require(shutil.disk_usage(STATE).free >= 2 * 1024**3, "Moins de 2 Gio libres sur la racine")
+    require(run("findmnt", "-nro", "TARGET", "--target", STATE).strip() == "/",
+            "Le dossier de sauvegarde doit se trouver sur la racine Btrfs")
+    saved, options, roots = boot_state(target)
+    folder = Path(tempfile.mkdtemp(prefix="avant-", dir=STATE))
+    print(f"Sauvegarde et journal de reprise : {folder}", flush=True)
+    default = run("grubby", "--default-kernel").strip()
+    require(default.startswith("/boot/vmlinuz-") and Path(default).is_file(),
+            "Entrée par défaut illisible")
+    (folder / "default-kernel").write_text(default + "\n")
+    (folder / "versionlock.toml").write_text(original)
+    run("tar", "--acls", "--xattrs", "--selinux", "--numeric-owner", "--one-file-system",
+        "-cpf", folder / "boot.tar", "-C", BOOT, ".")
+    run("tar", "-tf", folder / "boot.tar")
+    require(run("findmnt", "-nro", "FSTYPE", "--mountpoint", BOOT / "efi").strip() == "vfat",
+            "Partition EFI séparée requise")
+    run("tar", "--one-file-system", "-cpf", folder / "efi.tar", "-C", BOOT / "efi", ".")
+    run("tar", "-tf", folder / "efi.tar")
+    run("btrfs", "subvolume", "snapshot", "-r", "/", folder / "root", capture=False)
+    run("sync", "-f", folder)
+    return folder, saved, options, roots, default
+
+
+def apply_update(manifest, paths, tx):
+    target = manifest["target_kernel"]
+    original = LOCKS.read_text()
+    expected = {identity(path) for path in paths}
+    kernel_locks = {item for item in installed() if item[0] in KERNELS
+                    and item[1] == manifest["kernel_evr"] and item[2] == "x86_64"}
+    locks = updated_locks(original, expected | kernel_locks)
+    # Journal durable avant RPM. Un échec bloque une nouvelle tentative jusqu'à examen.
+    require(not any(os.path.lexists(p) for p in
+                    ("/system-update", "/etc/system-update",
+                     "/var/lib/dnf/offline/offline-transaction-state.toml",
+                     "/usr/lib/sysimage/libdnf5/offline/offline-transaction-state.toml",
+                     "/var/lib/PackageKit/prepared-update")),
+            "Une transaction hors ligne est en attente")
+    require(input(f"Taper INSTALLER {target} pour appliquer : ") == f"INSTALLER {target}",
+            "Installation annulée")
+    result = tx.test()
+    require(result == tx.TransactionRunResult_SUCCESS,
+            f"Test RPM échoué : {tx.transaction_result_to_string(result)}")
+    folder, saved, options, roots, default = backup(original, target)
+    require(LOCKS.read_text() == original, "Le fichier versionlock a changé")
+    atomic_write(STATE / "incomplete", str(folder).encode(), 0o600)
+    try:
+        tx.set_description("Universal Blue NVIDIA / noyau Fedora")
+        result = tx.run()
+        require(result == tx.TransactionRunResult_SUCCESS,
+                f"Transaction DNF échouée : {tx.transaction_result_to_string(result)}")
+        require(expected <= installed(), "Inventaire RPM final incomplet")
+        require(LOCKS.read_text() == original, "Le fichier versionlock a changé")
+        atomic_write(LOCKS, locks.encode(), stat.S_IMODE(LOCKS.stat().st_mode))
+        disk_modules(manifest)
+        verify_boot(target, saved, options, roots, configure=True)
+        run("grubby", "--set-default", BOOT / f"vmlinuz-{target}", capture=False)
+        verify_boot(target, saved, options, roots)
+        run("sync", "-f", BOOT)
+        atomic_write(STATE / "expected.json", json.dumps({
+            "target_kernel": target, "driver_version": manifest["driver_version"],
+            "boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
+        }).encode(), 0o644)
+        (STATE / "incomplete").unlink()
+        run("sync", "-f", STATE)
+    except (Exception, KeyboardInterrupt):
+        # Le secours et les archives restent disponibles, même si ce réglage échoue.
+        if Path(default).is_file():
+            subprocess.run(["grubby", "--set-default", default], check=False)
+        print(f"Transaction potentiellement partielle. Reprise depuis {folder}.", file=sys.stderr)
+        raise
+    print("Mise à jour vérifiée sur disque. Après redémarrage : update-ublue-nvidia --verify")
+
+
+def verify_running():
+    require(not (STATE / "incomplete").exists(), "Une tentative est à examiner dans /var/lib/ublue-nvidia")
+    expected = STATE / "expected.json"
+    release = os.uname().release
+    loaded = Path("/sys/module/nvidia/version").read_text().strip()
+    if expected.exists():
+        manifest = json.loads(expected.read_text())
+        require(Path("/proc/sys/kernel/random/boot_id").read_text().strip() != manifest["boot_id"],
+                "Redémarrage requis avant la vérification")
+    else:
+        manifest = {"target_kernel": release, "driver_version": loaded}
+        print("Vérification du système démarré, sans cible d’une installation suivie.")
+    require((release, loaded) == (manifest["target_kernel"], manifest["driver_version"]),
+            "Le noyau ou le pilote chargé diffère de la cible")
+    disk_modules(manifest)
+    run("nvidia-smi", capture=False)
+    print(f"Noyau {release}, NVIDIA {loaded} et signatures des cinq modules vérifiés.")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--dry-run", action="store_true", help="résolution DNF sans installation (défaut)")
+    modes.add_argument("--verify", action="store_true", help="contrôler le système démarré")
+    modes.add_argument("--apply", action="store_true", help="appliquer le plan après confirmation")
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--staging", type=Path, help="répertoire staging existant")
+    source.add_argument("--stage-test", action="store_true", help="préparer aussi la version actuelle")
+    args = parser.parse_args()
+    require(not (args.verify and (args.staging or args.stage_test)), "Staging inutile en mode verify")
+    require(not args.apply or (os.geteuid() == 0 and args.staging and sys.stdin.isatty()
+                              and HERE == Path("/usr/local/lib/ublue-nvidia")),
+            "--apply exige sudo, un staging explicite et les scripts de confiance dans /usr/local/lib/ublue-nvidia")
+    require(os.geteuid() != 0 or args.apply, "Exécuter la simulation et verify sans sudo")
+    if args.apply:
+        os.environ.clear()
+        os.environ.update(PATH="/usr/sbin:/usr/bin", LANG="C", LC_ALL="C", HOME="/root")
+    else:
+        os.environ.update(LC_ALL="C")
+    verify_platform()
+    if args.verify:
+        verify_running()
+        return
+    with contextlib.ExitStack() as stack:
+        if args.apply:
+            STATE.mkdir(mode=0o755, exist_ok=True)
+            lock = stack.enter_context((STATE / "maintenance.lock").open("a"))
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            require(not (STATE / "incomplete").exists(), "Une tentative précédente est à examiner")
+        temp = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="ublue-nvidia-",
+                                                                   dir="/var/tmp")))
+        source = args.staging or stage_online(args.stage_test, temp)
+        if source is None:
+            print("Aucune mise à jour candidate. Utiliser --stage-test pour simuler le lot courant.")
+            return
+        manifest, paths = read_stage(source, temp)
+        require(not args.apply or not manifest["test_mode"], "Un lot stage-test ne peut pas être appliqué")
+        verify_bundle(manifest, paths, temp, args.apply)
+        paths += kernel_packages(manifest, temp)
+        before = installed()
+        base, tx, items = resolve(paths, before, temp, args.apply, manifest["target_kernel"])
+        print(f"Cible : {manifest['target_kernel']} / NVIDIA {manifest['driver_version']}", flush=True)
+        if any(action == dnf.transaction.TransactionItemAction_REPLACED and name == "kmod-nvidia"
+               for action, (name, _, _) in items):
+            print("Le kmod générique sera remplacé. L’ancien noyau normal peut perdre NVIDIA.")
+        for action, (name, evr, arch) in items:
+            print(f"  {action}  {name}-{evr}.{arch}")
+        if tx.empty():
+            print("Transaction vide : RPM déjà installés.")
+        elif args.apply:
+            apply_update(manifest, paths, tx)
+        else:
+            print("Plan DNF validé. Aucun RPM installé.")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, KeyError, TypeError,
+            IndexError, EOFError, KeyboardInterrupt) as error:
+        print(f"[ÉCHEC] {error}", file=sys.stderr)
+        sys.exit(2)
