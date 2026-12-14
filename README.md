@@ -4,7 +4,7 @@ My personal dotfiles, managed with [chezmoi](https://www.chezmoi.io/) and versio
 
 This repository contains my configuration files, preferences, and development environment settings.
 
-The goal is to maintain a clean, reproducible, and easy-to-manage setup across **macOS, Linux (Fedora), and Windows**.
+The repository tracks configurations for **macOS and Fedora Linux**. The installation guide also covers installing chezmoi on Windows.
 
 ## What's included?
 
@@ -33,10 +33,11 @@ The goal is to maintain a clean, reproducible, and easy-to-manage setup across *
 - `check-ublue-nvidia` — Check for compatible Fedora kernel and Universal Blue NVIDIA updates and stage verified RPMs.
 - `verify-ublue-module` — Verify kernel module signatures against the Universal Blue certificate.
 - `update-ublue-nvidia` — Simulate an update, apply a reviewed candidate, or verify the running system.
+- GNOME Software user service override — Disable its DKMS plugin to prevent recurring MOK enrollment prompts on Fedora systems using pre-signed Universal Blue NVIDIA kernel modules.
 
 ### Security
 
-- [Bitwarden](https://bitwarden.com/) — SSH agent integration on macOS
+- [Bitwarden](https://bitwarden.com/) — SSH agent integration on macOS and with the Bitwarden Flatpak in Fedora Bash
 
 ## Repository structure
 
@@ -47,8 +48,12 @@ The goal is to maintain a clean, reproducible, and easy-to-manage setup across *
 ├── dot_bashrc
 ├── dot_zshrc
 ├── dot_config/
-│   └── eza/
-│       └── theme.yml
+│   ├── eza/
+│   │   └── theme.yml
+│   └── systemd/
+│       └── user/
+│           └── gnome-software.service.d/
+│               └── 90-disable-dkms.conf
 ├── dot_local/
 │   └── bin/
 │       ├── executable_check-ublue-nvidia
@@ -105,7 +110,7 @@ Once you’ve reviewed the diff, run `chezmoi apply`.
 ### Behavior on Fedora
 
 - The eza theme is managed at `~/.config/eza/theme.yml` without requesting private permissions on `~/.config`. In a new Bash session, the `eza` alias enables colors, icons, and a detailed listing.
-- `dot_bashrc` manages `~/.bashrc`. Review the diff before applying it on another machine. It uses Starship, the Zed Flatpak, and Bitwarden and Lerd paths under `/home/julien`.
+- `dot_bashrc` manages `~/.bashrc`. Review the diff before applying it on another machine. It uses Starship and the Zed Flatpak, sets `SSH_AUTH_SOCK` to the Bitwarden Flatpak's SSH agent socket, and adds Lerd to `PATH`. Both paths are under `/home/julien`.
 - Chezmoi skips `~/.zshrc` on Linux when Zsh is unavailable. If you use Bash, you can still apply the eza theme. If you install Zsh, review `chezmoi diff` again before applying.
 - Chezmoi skips the macOS Ghostty directory on Linux. Keep your Fedora Ghostty settings in `~/.config/ghostty/config.ghostty`.
 
