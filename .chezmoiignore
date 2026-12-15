@@ -12,3 +12,7 @@ Library/**
 # Repository-only documentation
 docs
 docs/**
+
+# NVIDIA recovery development tools
+tools
+tools/**
