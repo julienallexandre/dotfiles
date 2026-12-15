@@ -30,6 +30,7 @@ The repository tracks configurations for **macOS and Fedora Linux**. The install
 
 ### System maintenance
 
+- `install-ublue-nvidia` — Prepare dependencies, trusted keys, privileged tools and the rescue environment; plan the initial NVIDIA installation.
 - `check-ublue-nvidia` — Check for compatible Fedora kernel and Universal Blue NVIDIA updates and stage verified RPMs.
 - `verify-ublue-module` — Verify kernel module signatures against the Universal Blue certificate.
 - `update-ublue-nvidia` — Simulate an update, apply a reviewed candidate, or verify the running system.
@@ -57,6 +58,7 @@ The repository tracks configurations for **macOS and Fedora Linux**. The install
 ├── dot_local/
 │   └── bin/
 │       ├── executable_check-ublue-nvidia
+│       ├── executable_install-ublue-nvidia
 │       ├── executable_update-ublue-nvidia
 │       └── executable_verify-ublue-module
 ├── private_Library/
@@ -157,27 +159,67 @@ chezmoi re-add ~/.zshrc
 
 ### Universal Blue NVIDIA maintenance
 
-The updater targets Fedora 45 x86_64 with DNF5, Secure Boot, SELinux Enforcing, and Universal Blue NVIDIA open kernel modules. The apply workflow expects a Btrfs root and an existing `root-ublue-rescue` subvolume with its own BLS entry and files under `/boot/ublue-rescue`.
+The workflow targets Fedora Workstation 45 x86_64 with DNF5, Secure Boot, SELinux Enforcing and Universal Blue NVIDIA open kernel modules. The apply workflow requires Btrfs, a dedicated `root-ublue-rescue` subvolume, its BLS entry and files under `/boot/ublue-rescue`.
 
-Run the checks as your regular user:
+| Script | Purpose |
+| --- | --- |
+| `install-ublue-nvidia` | Prepare dependencies, trusted keys, privileged tools and rescue; plan initial installation. |
+| `check-ublue-nvidia` | Check compatibility and stage authenticated RPMs. |
+| `update-ublue-nvidia` | Simulate updates, apply reviewed candidates and verify the running system. |
+| `verify-ublue-module` | Verify kernel module signatures against the Universal Blue certificate. |
+
+#### Initial setup (VM only for initial RPM installation)
+
+Run as a regular user; administrative steps request elevation. Review each result before continuing.
 
 ```bash
-~/.local/bin/check-ublue-nvidia
-~/.local/bin/update-ublue-nvidia
-~/.local/bin/update-ublue-nvidia --stage-test
-~/.local/bin/update-ublue-nvidia --verify
+install-ublue-nvidia --dry-run
+install-ublue-nvidia --install
+install-ublue-nvidia --deploy-tools
+install-ublue-nvidia --create-rescue
+install-ublue-nvidia --check-rescue
 ```
 
-The updater defaults to a DNF simulation. Use `--stage-test` to simulate the current packages when no update is available. The scripts check the OCI signature and RPM contents, verify the Negativo17 RPM signatures and five NVIDIA module signatures, and check compatibility with the target kernel. The generic kmod RPM is authenticated by its digest in the signed OCI image. The test lot of 18 RPMs produced an empty DNF transaction because those versions were already installed. The running-system check also passed on Fedora kernel `7.3.8-300.fc45.x86_64` with NVIDIA `620.85.02`.
+Complete any required MOK enrollment and test a real rescue boot before planning the initial transaction. On encrypted systems, ensure local console access and the disk unlock credentials are available.
 
-The scripts require the enrolled Universal Blue certificate and trusted public keys, plus DNF5, RPM, `python3-libdnf5`, `python3-rpm`, `distribution-gpg-keys`, Cosign, Skopeo, Podman, jq, mokutil, and the module tools. Applying updates also requires the Btrfs, GRUB, and SELinux administration tools.
+```bash
+install-ublue-nvidia --plan-install
+```
 
-To keep a candidate, run `check-ublue-nvidia --stage`. Exit code `3` means a candidate was found. Use the printed staging directory with `update-ublue-nvidia --staging PATH` to review the plan.
+`--apply-install` is an experimental, VM-only initial RPM installation path. It requires interactive confirmation. Do not use it to reinstall an existing physical workstation.
 
-> [!IMPORTANT]
-> `--apply` still needs its first validation with a real update candidate. It rejects test lots and requires reviewed root-owned copies of the updater, module verifier, and Cosign in `/usr/local/lib/ublue-nvidia`, plus confirmation at the terminal.
+#### Daily checks
 
-The apply workflow saves the Btrfs root, boot files, EFI partition, and DNF version locks before running the transaction. It keeps existing kernels and checks that the dedicated rescue entry is preserved. Replacing the generic kmod can leave an older regular kernel without its NVIDIA module. After reboot, use `update-ublue-nvidia --verify` to check the selected kernel, loaded driver, and signed modules.
+```bash
+check-ublue-nvidia
+update-ublue-nvidia --verify
+install-ublue-nvidia --check-versionlocks
+install-ublue-nvidia --check-rescue
+```
+
+The rescue check is structural, not proof of bootability. The version-lock check is static; it does not prove enforcement by every package manager. In a VM without NVIDIA hardware, the updater can verify disk modules but cannot validate GPU operation. The normal checker remains strict about the loaded driver.
+
+#### Update workflow
+
+```bash
+check-ublue-nvidia --stage
+update-ublue-nvidia --staging PATH --dry-run
+```
+
+Replace `PATH` with the printed staging directory. Checker exit code 3 indicates a candidate. The updater defaults to simulation. With no available update, `update-ublue-nvidia --stage-test` can test the current packages; test lots cannot be applied.
+
+The privileged `--apply` workflow requires an explicit real staging directory, interactive confirmation, and reviewed root-owned copies of the updater, verifier and Cosign in `/usr/local/lib/ublue-nvidia`. The first nonempty real update remains unvalidated; test it in a VM before applying it to a physical workstation. Existing kernels are retained, but replacing the generic kmod may leave older regular kernels without an NVIDIA module.
+
+The workflow verifies the signed OCI image, Negativo17 RPM signatures, the generic kmod against authenticated OCI contents, five kernel module signatures and compatibility. It checks pending offline transactions and saves a read-only Btrfs root snapshot, boot and EFI archives, and version locks before an RPM transaction. A persistent `incomplete` marker records unfinished work. A hard interruption can bypass error handling.
+
+See [Manual recovery](docs/ublue-nvidia-recovery.md) for the tested recovery scenario and its limitations.
+
+#### Validation status (2026-12-15)
+
+- Validated: fresh VM installation, ordinary DNF5 and GNOME Software offline updates, version-lock solver behavior with a controlled test package, staging and empty update simulation, real partial RPM interruption, rescue boot and manual root recovery without a hypervisor rollback.
+- Validated on a physical RTX 3070: script deployment, signed modules, loaded driver, checker and updater verification.
+- Pending: physical rescue boot with LUKS, Fortnite/Easy Anti-Cheat after deployment, and a real nonempty update candidate.
+- Not implemented: automatic rollback. Full boot/EFI archive restoration and recovery on encrypted physical hardware are not validated.
 
 ### Publishing changes
 

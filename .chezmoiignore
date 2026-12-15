@@ -8,3 +8,7 @@ Library/**
 .zshrc
 {{ end }}
 {{ end }}
+
+# Repository-only documentation
+docs
+docs/**
