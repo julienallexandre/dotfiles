@@ -35,6 +35,7 @@ TMP_DIR=""
 CONTAINER=""
 STAGE_MODE=0
 STAGE_TEST_MODE=0
+STAGE_INITIAL_MODE=0
 STAGE_DIR=""
 CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/ublue-nvidia"
 
@@ -230,12 +231,17 @@ case "${1:-}" in
     --stage-test)
         STAGE_TEST_MODE=1
         ;;
+    --stage-initial)
+        STAGE_TEST_MODE=1
+        STAGE_INITIAL_MODE=1
+        ;;
     --help|-h)
-        printf 'Usage: %s [--stage|--stage-test]\n' "${0##*/}"
+        printf 'Usage: %s [--stage|--stage-test|--stage-initial]\n' "${0##*/}"
         printf '\n'
         printf '  Sans argument : vérifier les mises à jour.\n'
         printf '  --stage       : préparer une mise à jour disponible.\n'
         printf '  --stage-test  : tester la préparation des RPM actuels.\n'
+        printf '  --stage-initial : préparer un lot initial de test, jamais applicable.\n'
         exit 0
         ;;
     *)
@@ -497,7 +503,11 @@ success "Signature Universal Blue vérifiée."
 # Récupération de l'image
 # ============================================================
 
-TMP_DIR=$(mktemp -d)
+# Do not put multi-GiB OCI exports on the /tmp tmpfs.
+free_kib=$(df -Pk /var/tmp | awk 'END {print $4}')
+[[ "$free_kib" =~ ^[0-9]+$ ]] && (( free_kib >= 8 * 1024 * 1024 )) ||
+    fail "Moins de 8 Gio disponibles dans /var/tmp."
+TMP_DIR=$(mktemp -d /var/tmp/ublue-check.XXXXXXXX)
 
 mkdir -p "$TMP_DIR/rpms"
 
@@ -589,7 +599,7 @@ while IFS= read -r path; do
                     cd "$MODULE_DIR"
 
                     rpm2cpio "$TMP_DIR/module.rpm" |
-                        cpio -idm --quiet --no-absolute-filenames
+                        cpio -idm --no-absolute-filenames
                 ) || fail "Extraction des modules NVIDIA impossible."
 
                 find "$MODULE_DIR" -type f \
@@ -976,6 +986,22 @@ if (( KMOD_DOWNGRADE == 1 ||
     exit "$EXIT_DOWNGRADE"
 fi
 
+# Un lot initial est exclusivement un lot de test. Toutes les validations
+# OCI, RPM, signatures des cinq modules et compatibilité ont déjà réussi.
+if (( STAGE_INITIAL_MODE == 1 )); then
+    if (( KMOD_MISSING == 1 && NVIDIA_PACKAGES_MISSING == ${#EXPECTED_PACKAGES[@]} )); then
+        conflicting=$(rpm -qa --qf '%{NAME}\n' 'akmod-nvidia*' 'kmod-nvidia*' 'xorg-x11-drv-nvidia*') ||
+            fail "Inventaire des anciens pilotes indisponible."
+        [[ -z "$conflicting" && -z "$DRIVER_VERSION" ]] ||
+            fail "Un ancien pilote NVIDIA est présent. Migration non prise en charge."
+        section "Préparation initiale (test uniquement)"
+        stage_packages
+        warn "Lot de test : --apply interdit. Les dépendances initiales restent à résoudre."
+        exit "$EXIT_UPDATE"
+    fi
+    fail "Ce mode exige une installation sans pilote NVIDIA ; utiliser --stage-test sur un système déjà configuré."
+fi
+
 # Priorité 2 : installation incomplète
 if (( KMOD_MISSING == 1 ||
       NVIDIA_PACKAGES_MISSING > 0 ||
@@ -1070,17 +1096,39 @@ if [[ -n "$LOADED_DRIVER_VERSION" &&
 fi
 
 # Priorité 5 : vérifier le fonctionnement réel
-[[ -n "$LOADED_DRIVER_VERSION" ]] ||
-    fail "Module NVIDIA non chargé."
+if (( STAGE_TEST_MODE == 1 )) &&
+   systemd-detect-virt --vm --quiet &&
+   [[ -z "$LOADED_DRIVER_VERSION" ]]; then
 
-(( NVIDIA_OPERATIONAL == 1 )) ||
-    fail "Le pilote NVIDIA n'est pas opérationnel."
+    command -v lspci >/dev/null 2>&1 ||
+        fail "Impossible de vérifier le matériel PCI."
+
+    PCI_DEVICES=$(LC_ALL=C lspci -n) ||
+        fail "Inventaire PCI indisponible."
+
+    if grep -qiE '^[^ ]+[[:space:]]+[0-9a-f]{4}:[[:space:]]+10de:' \
+        <<< "$PCI_DEVICES"; then
+        fail "Matériel NVIDIA présent mais module non chargé."
+    fi
+
+    warn "VM sans matériel NVIDIA : validation matérielle non applicable."
+
+else
+    [[ -n "$LOADED_DRIVER_VERSION" ]] ||
+        fail "Module NVIDIA non chargé."
+
+    (( NVIDIA_OPERATIONAL == 1 )) ||
+        fail "Le pilote NVIDIA n'est pas opérationnel."
+fi
 
 # Priorité 6 : système à jour
 success "Le noyau Fedora est à jour."
 success "Le pilote NVIDIA Universal Blue est à jour."
 success "Toutes les bibliothèques attendues sont à jour."
-success "Le pilote NVIDIA chargé est opérationnel."
+if [[ -n "$LOADED_DRIVER_VERSION" ]] &&
+   (( NVIDIA_OPERATIONAL == 1 )); then
+    success "Le pilote NVIDIA chargé est opérationnel."
+fi
 success "Aucune mise à jour nécessaire."
 if (( STAGE_TEST_MODE == 1 )); then
     section "Test de préparation des paquets"

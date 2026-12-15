@@ -1,0 +1,1162 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+export LC_ALL=C
+umask 077
+
+TRUST_DIR=/etc/pki/ublue
+ROOT_BIN=/usr/local/lib/ublue-nvidia
+BIN_DIR="$HOME/.local/bin"
+MODE=dry-run
+TMP_DIR=""
+ISSUES=0
+PACKAGES=(curl podman skopeo jq mokutil openssl cpio zstd kmod python3 python3-rpm python3-libdnf5 distribution-gpg-keys dnf5-plugins btrfs-progs grubby dracut)
+MODULES=(nvidia nvidia_drm nvidia_modeset nvidia_uvm nvidia_peermem)
+
+info() { printf '[INFO] %s\n' "$*"; }
+success() { printf '[ OK ] %s\n' "$*"; }
+warn() { printf '[WARN] %s\n' "$*"; }
+issue() { warn "$@"; ISSUES=$((ISSUES+1)); }
+fail() { printf '[FAIL] %s\n' "$*" >&2; exit 2; }
+section() { printf '\n=== %s ===\n\n' "$*"; }
+cleanup() { if [[ -n "$TMP_DIR" ]]; then rm -rf -- "$TMP_DIR"; fi; }
+trap cleanup EXIT
+trap 'fail "Erreur inattendue, ligne $LINENO."' ERR
+
+usage() {
+    cat <<'HELP'
+Usage: install-ublue-nvidia [OPTION]
+  --check     Vérifier les prérequis locaux, sans modification.
+  --dry-run   Afficher les actions prévues (défaut), sans modification.
+  --install   Préparer les dépendances et les clés MOK uniquement.
+  --deploy-tools  Installer les trois outils root après vérification et confirmation.
+  --check-rescue   Contrôler le secours existant (sudo -v au préalable).
+  --create-rescue  Créer un secours absent après confirmation.
+  --check-versionlocks  Contrôler les verrous DNF existants, sans modification.
+  --plan-install  Préparer et simuler les RPM et dépendances (réseau/cache).
+  --apply-install  Installation initiale expérimentale, VM uniquement.
+  --check-initial-disk  Vérifier les modules sur disque après installation en VM.
+  --help      Afficher cette aide.
+
+Fedora Workstation 45 x86_64 uniquement.
+Pour les contrôles protégés, exécuter sudo -v avant --check.
+--deploy-tools ne modifie ni les pilotes, ni le démarrage, ni DNF.
+Aucune mise à jour automatique. Installation initiale réelle : VM uniquement.
+Les versionlocks initiaux sont créés par --apply-install, pas séparément.
+La création du secours exige --create-rescue.
+Codes : 0 = contrôles OK, 1 = prérequis à compléter,
+        2 = erreur, 5 = validation MOK au redémarrage nécessaire.
+HELP
+}
+(( $# <= 1 )) || fail 'Trop d’arguments.'
+case "${1:-}" in
+    ''|--dry-run) MODE=dry-run ;;
+    --check) MODE=check ;;
+    --install) MODE=install ;;
+    --deploy-tools) MODE=deploy-tools ;;
+    --check-rescue) MODE=check-rescue ;;
+    --create-rescue) MODE=create-rescue ;;
+    --check-versionlocks) MODE=check-versionlocks ;;
+    --plan-install) MODE=plan-install ;;
+    --apply-install) MODE=apply-install ;;
+    --check-initial-disk) MODE=check-initial-disk ;;
+    --help|-h) usage; exit 0 ;;
+    *) fail "Argument inconnu : $1" ;;
+esac
+(( EUID != 0 )) || fail 'Exécuter sans sudo.'
+
+section 'Système'
+source /etc/os-release
+[[ "${ID:-}" == fedora && "${VARIANT_ID:-}" == workstation && "$(rpm -E '%fedora')" == 45 && "$(uname -m)" == x86_64 ]] || fail 'Fedora Workstation 45 x86_64 requis.'
+success 'Fedora Workstation 45 x86_64'
+info "Noyau : $(uname -r)"
+[[ "$(getenforce)" == Enforcing ]] || fail 'SELinux doit être Enforcing.'
+success 'SELinux Enforcing'
+GPU_FOUND=0
+for dev in /sys/bus/pci/devices/*; do
+    [[ -r "$dev/vendor" && -r "$dev/class" ]] || continue
+    if [[ "$(cat "$dev/vendor")" == 0x10de && "$(cat "$dev/class")" == 0x03* ]]; then GPU_FOUND=1; break; fi
+done
+if (( GPU_FOUND )); then
+    success 'GPU NVIDIA détecté (compatibilité nvidia-open à confirmer selon le modèle).'
+elif systemd-detect-virt --vm --quiet; then
+    warn "VM sans GPU NVIDIA : validation du système et des RPM uniquement."
+elif [[ "$MODE" == plan-install || "$MODE" == check-versionlocks || "$MODE" == check-initial-disk ]]; then
+    warn 'Aucun GPU NVIDIA : contrôle/simulation uniquement (VM possible).'
+else
+    fail 'Aucun contrôleur graphique NVIDIA détecté.'
+fi
+
+# ============================================================
+# Déploiement des outils privilégiés (indépendant des RPM NVIDIA)
+# ============================================================
+deploy_tools() {
+    local cosign_path release_digest api version=3.1.6 answer name
+    local update_sha=5a8b5b1fb28906c2c43e6daf6a2642dfaaafb8a978622524b10101ab0f60b32a
+    local verifier_sha=9ce146be1887a1b5ffeca808cb963c16afd1843a06fcd04618d30898f4e01dd6
+    section 'Déploiement des outils privilégiés'
+    for name in curl jq sha256sum sudo; do
+        command -v "$name" >/dev/null 2>&1 || fail "Commande manquante : $name"
+    done
+    for name in update-ublue-nvidia verify-ublue-module; do
+        [[ -f "$BIN_DIR/$name" && ! -L "$BIN_DIR/$name" ]] || fail "Fichier source absent ou lien symbolique : $name"
+    done
+    # Empreintes des versions examinées sur la branche main du dépôt dotfiles.
+    printf '%s  %s\n' "$update_sha" "$BIN_DIR/update-ublue-nvidia" | sha256sum -c --status || fail 'Updater différent de la version examinée. Revoir le code avant de changer son empreinte.'
+    printf '%s  %s\n' "$verifier_sha" "$BIN_DIR/verify-ublue-module" | sha256sum -c --status || fail 'Vérificateur différent de la version examinée. Revoir le code avant de changer son empreinte.'
+    success 'Empreintes des deux scripts conformes aux versions examinées.'
+    cosign_path=$(command -v cosign) || fail 'Cosign absent.'
+    [[ "$cosign_path" == /* && -f "$cosign_path" && ! -L "$cosign_path" ]] || fail 'Cosign doit être un fichier régulier, sans lien symbolique.'
+    # Ne pas exécuter le binaire local pour identifier sa version.
+    # Comparaison avec le digest de l'asset officiel GitHub, obtenu via HTTPS.
+    # Ce contrôle n'est pas une vérification d'attestation Sigstore de la release.
+    api="https://api.github.com/repos/sigstore/cosign/releases/tags/v$version"
+    release_digest=$(curl --fail --silent --show-error --proto '=https' --connect-timeout 15 --max-time 60 "$api" | jq -er --arg tag "v$version" '
+        select(.tag_name == $tag and .draft == false and .prerelease == false)
+        | [.assets[] | select(.name == "cosign-linux-amd64") | .digest]
+        | select(length == 1) | .[0] | select(type == "string" and test("^sha256:[a-f0-9]{64}$"))
+    ') || fail 'Digest officiel Cosign indisponible : aucun déploiement effectué.'
+    release_digest=${release_digest#sha256:}
+    printf '%s  %s\n' "$release_digest" "$cosign_path" | sha256sum -c --status || fail "Cosign ne correspond pas au binaire officiel v$version ; aucun déploiement."
+    success "Cosign v$version : digest de la release officielle conforme (HTTPS)."
+    info "Scripts sources : $BIN_DIR"
+    info "Destination : $ROOT_BIN (root:root, 755)"
+    info "SHA-256 updater : $update_sha"
+    info "SHA-256 vérificateur : $verifier_sha"
+    info "SHA-256 Cosign : $release_digest"
+    info 'Aucun pilote, paquet, certificat ou paramètre de démarrage ne sera modifié.'
+    info 'Une copie root existante différente sera refusée, jamais écrasée.'
+    read -r -p 'Taper DEPLOYER pour confirmer : ' answer </dev/tty || fail 'Terminal interactif requis.'
+    [[ "$answer" == DEPLOYER ]] || fail 'Déploiement annulé.'
+    # Le helper root vérifie de nouveau les octets copiés dans un espace privé.
+    # Aucun fichier provenant du HOME n'est exécuté avec sudo.
+    sudo /usr/bin/python3 -I - "$BIN_DIR" "$cosign_path" "$update_sha" "$verifier_sha" "$release_digest" <<'PYROOT'
+import hashlib
+import os
+from pathlib import Path
+import shutil
+import stat
+import sys
+import tempfile
+
+parent = Path('/usr/local/lib')
+dest = parent / 'ublue-nvidia'
+source, cosign, update_hash, verify_hash, cosign_hash = sys.argv[1:]
+items = {
+    'update-ublue-nvidia': (Path(source) / 'update-ublue-nvidia', update_hash),
+    'verify-ublue-module': (Path(source) / 'verify-ublue-module', verify_hash),
+    'cosign': (Path(cosign), cosign_hash),
+}
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+def safe_dir(path):
+    st = path.lstat()
+    require(stat.S_ISDIR(st.st_mode) and st.st_uid == st.st_gid == 0
+            and not st.st_mode & 0o022, f'Répertoire non sûr : {path}')
+
+def digest(path):
+    with path.open('rb') as f:
+        return hashlib.file_digest(f, 'sha256').hexdigest()
+
+def existing_ok(path, expected):
+    st = path.lstat()
+    require(stat.S_ISREG(st.st_mode) and st.st_uid == st.st_gid == 0
+            and stat.S_IMODE(st.st_mode) == 0o755 and st.st_nlink == 1,
+            f'Copie root non conforme : {path}')
+    require(digest(path) == expected, f'Copie root différente : {path} (pas d’écrasement)')
+
+def copy_verified(source, target, expected):
+    fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, 'rb') as src, target.open('xb') as out:
+        st = os.fstat(src.fileno())
+        require(stat.S_ISREG(st.st_mode), f'Source non régulière : {source}')
+        require(0 < st.st_size <= 256 * 1024**2, f'Taille de source inattendue : {source}')
+        count = 0
+        h = hashlib.sha256()
+        while chunk := src.read(1024 * 1024):
+            count += len(chunk)
+            require(count <= 256 * 1024**2, 'Source trop volumineuse')
+            h.update(chunk)
+            out.write(chunk)
+        require(h.hexdigest() == expected, f'Empreinte invalide pendant la copie : {source}')
+        os.fchown(out.fileno(), 0, 0)
+        os.fchmod(out.fileno(), 0o755)
+        out.flush()
+        os.fsync(out.fileno())
+
+try:
+    require(os.geteuid() == 0, 'Root requis')
+    for directory in (Path('/'), Path('/usr'), Path('/usr/local'), parent):
+        safe_dir(directory)
+    exists = os.path.lexists(dest)
+    if exists:
+        safe_dir(dest)
+        require(stat.S_IMODE(dest.stat().st_mode) == 0o755, 'Permissions de destination différentes de 755')
+        require(set(p.name for p in dest.iterdir()) <= set(items), 'Fichiers inattendus dans la destination')
+        for name, (_, expected) in items.items():
+            if os.path.lexists(dest / name):
+                existing_ok(dest / name, expected)
+    # Préparer et authentifier tout le lot avant de publier un fichier.
+    work = Path(tempfile.mkdtemp(prefix='.ublue-tools-', dir=parent))
+    created = []
+    try:
+        for name, (path, expected) in items.items():
+            copy_verified(path, work / name, expected)
+        if not exists:
+            work.chmod(0o755)
+            # Le parent est protégé ; ne pas remplacer une destination apparue entre-temps.
+            require(not os.path.lexists(dest), 'Destination apparue pendant le déploiement')
+            work.rename(dest)
+            work = None
+        else:
+            try:
+                for name, (_, expected) in items.items():
+                    if os.path.lexists(dest / name):
+                        existing_ok(dest / name, expected)
+                    else:
+                        # Création exclusive, sans écrasement ; unlink du staging ensuite.
+                        os.link(work / name, dest / name, follow_symlinks=False)
+                        created.append(dest / name)
+                        (work / name).unlink()
+            except BaseException:
+                for path in created:
+                    path.unlink(missing_ok=True)
+                raise
+    finally:
+        if work is not None:
+            shutil.rmtree(work)
+    for name, (_, expected) in items.items():
+        existing_ok(dest / name, expected)
+        print(f'[ OK ] {dest / name} : root:root, 755, SHA-256 valide')
+except (OSError, ValueError) as error:
+    print(f'[FAIL] {error}', file=sys.stderr)
+    sys.exit(2)
+PYROOT
+    sudo /usr/sbin/restorecon -RF "$ROOT_BIN" || fail 'Outils copiés, mais restauration des contextes SELinux échouée.'
+    success 'Outils privilégiés déployés. Aucun pilote modifié.'
+}
+
+if [[ "$MODE" == deploy-tools ]]; then
+    deploy_tools
+    exit 0
+fi
+
+# ============================================================
+# Secours Btrfs : contrôle structurel ou création explicite
+# ============================================================
+rescue_tools() {
+    section 'Secours Btrfs approfondi'
+    # Le helper root ne charge aucun code ni configuration depuis le HOME.
+    sudo -n /usr/bin/python3 -I - "$MODE" <<'PYRESCUE'
+import os
+import re
+import shlex
+import shutil
+import stat
+import subprocess as sp
+import sys
+import tempfile
+from pathlib import Path
+
+os.environ.clear()
+os.environ.update(PATH='/usr/sbin:/usr/bin', LC_ALL='C', HOME='/root')
+BOOT = Path('/boot')
+BLS = BOOT / 'loader/entries'
+ENTRY = BLS / 'ublue-rescue.conf'
+DEST = BOOT / 'ublue-rescue'
+SUB = 'root-ublue-rescue'
+MODULES = {'nvidia', 'nvidia_drm', 'nvidia_modeset', 'nvidia_uvm', 'nvidia_peermem'}
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+def run(*args):
+    return sp.check_output(args, text=True).strip()
+
+def fields(path):
+    result = {}
+    for line in path.read_text().splitlines():
+        if line.strip() and not line.startswith('#'):
+            key, _, value = line.partition(' ')
+            result.setdefault(key, []).append(value.strip())
+    return result
+
+def one(data, key):
+    values = data.get(key, [])
+    require(len(values) == 1, f'Champ BLS ambigu ou absent : {key}')
+    return values[0]
+
+def safe(path, directory=False):
+    st = path.lstat()
+    require((stat.S_ISDIR(st.st_mode) if directory else stat.S_ISREG(st.st_mode))
+            and st.st_uid == 0 and not st.st_mode & 0o022, f'Fichier ou dossier non sûr : {path}')
+    if not directory:
+        require(st.st_size > 0, f'Fichier vide : {path}')
+
+def sub_exists():
+    return any(line.endswith(' path ' + SUB) for line in run('btrfs', 'subvolume', 'list', '/').splitlines())
+
+def root_args(args):
+    return {x for x in args if x.startswith(('root=', 'rd.luks.uuid='))}
+
+def check():
+    require(sub_exists(), 'Sous-volume de secours absent')
+    safe(DEST, True)
+    safe(ENTRY)
+    data = fields(ENTRY)
+    version = one(data, 'version')
+    require(re.fullmatch(r'[0-9][A-Za-z0-9._+-]*\.x86_64', version), 'Version de secours invalide')
+    linux = one(data, 'linux')
+    require(linux == f'/ublue-rescue/vmlinuz-{version}', 'Chemin kernel de secours inattendu')
+    initrd = f'/ublue-rescue/initramfs-{version}.img'
+    require(initrd in one(data, 'initrd').split(), 'Initramfs de secours absent de BLS')
+    safe(BOOT / linux[1:]); safe(BOOT / initrd[1:])
+    args = one(data, 'options').split()
+    require(root_args(args) == root_args(active_args), 'UUID racine ou LUKS différents du système actif')
+    require([a for a in args if a.startswith('rootflags=')] == [f'rootflags=subvol={SUB}'], 'Sous-volume BLS incorrect')
+    require([a for a in args if a.startswith('systemd.unit=')] == ['systemd.unit=multi-user.target'], 'Secours non configuré en mode texte')
+    blocked = {m.replace('-', '_') for a in args if a.startswith('module_blacklist=') for m in a.split('=', 1)[1].split(',')}
+    require(MODULES <= blocked, 'Modules NVIDIA non bloqués dans le secours')
+    require('lockdown=integrity' in args or 'lockdown=confidentiality' in args or 'lockdown=integrity' not in active_args,
+            'Le secours ne conserve pas le lockdown actif')
+    # Vérifie que l'archive initramfs est lisible par l'outil Fedora.
+    sp.run(['lsinitrd', str(BOOT / initrd[1:])], stdout=sp.DEVNULL, check=True)
+    print(f'[ OK ] BLS, UUID, kernel et initramfs de secours : {version}')
+    print('[ OK ] Sous-volume présent, mode texte et blocage NVIDIA configurés.')
+    print('[INFO] Contrôle structurel uniquement : démarrage réel et contenu du snapshot non validés.')
+
+def create():
+    require(shutil.disk_usage(BOOT).free >= 512 * 1024**2, 'Moins de 512 Mio libres dans /boot')
+    require(shutil.disk_usage('/').free >= 2 * 1024**3, 'Moins de 2 Gio libres sur la racine')
+    version = os.uname().release
+    require(re.fullmatch(r'[0-9][A-Za-z0-9._+-]*\.x86_64', version), 'Version de kernel inattendue')
+    candidates = [p for p in BLS.glob('*.conf') if fields(p).get('linux') == [f'/vmlinuz-{version}']]
+    require(len(candidates) == 1, 'Entrée BLS active ambiguë')
+    source = fields(candidates[0])
+    source_args = one(source, 'options').split()
+    require(root_args(source_args) == root_args(active_args), 'UUID BLS actif différent')
+    require([a for a in source_args if a.startswith('rootflags=')] == ['rootflags=subvol=root'], 'Options racine BLS non prises en charge')
+    kernel = BOOT / f'vmlinuz-{version}'
+    initramfs = BOOT / f'initramfs-{version}.img'
+    safe(kernel); safe(initramfs)
+    require(f'/{initramfs.name}' in one(source, 'initrd').split(), 'Initramfs actif inattendu')
+    require(set(one(source, 'initrd').split()) <= {f'/{initramfs.name}', '$tuned_initrd'}, 'Initrd additionnel non pris en charge')
+    sp.run(['lsinitrd', str(initramfs)], stdout=sp.DEVNULL, check=True)
+    require(not any(os.path.lexists(p) for p in (ENTRY, DEST)) and not sub_exists(), 'Secours partiel ou existant : refus de créer')
+    args = [a for a in source_args if not a.startswith(('rootflags=', 'systemd.unit=', 'module_blacklist='))]
+    previous = {m for a in source_args if a.startswith('module_blacklist=') for m in a.split('=', 1)[1].split(',') if m}
+    args += [f'rootflags=subvol={SUB}', 'systemd.unit=multi-user.target', 'module_blacklist=' + ','.join(sorted(MODULES | previous))]
+    root_uuid = next(a.split('=', 2)[2] for a in active_args if a.startswith('root=UUID='))
+    # Montage temporaire du niveau supérieur : aucun changement de fstab actif.
+    # Le snapshot est writable pour permettre un démarrage et un dépannage en TTY.
+    require(run('findmnt', '-nro', 'UUID', '--mountpoint', '/') == root_uuid, 'UUID Btrfs différent de la ligne kernel')
+    temp = tempfile.mkdtemp(prefix='ublue-rescue-', dir='/run')
+    mounted = False
+    try:
+        sp.run(['mount', '-t', 'btrfs', '-o', 'subvolid=5', f'UUID={root_uuid}', temp], check=True)
+        mounted = True
+        top = Path(temp)
+        snap = top / SUB
+        try:
+            require(not os.path.lexists(snap), 'Destination snapshot déjà présente')
+            require(run('findmnt', '-nro', 'FSROOT', '--mountpoint', temp) == '/', 'Montage Btrfs supérieur inattendu')
+            sp.run(['btrfs', 'subvolume', 'snapshot', '/', str(snap)], check=True)
+            # Adapter uniquement le fstab du snapshot et ne pas monter le home partagé.
+            fstab = snap / 'etc/fstab'
+            safe(fstab)
+            lines = []
+            count = 0
+            for line in fstab.read_text().splitlines():
+                parts = line.split()
+                if parts and not line.lstrip().startswith('#') and len(parts) >= 4:
+                    if parts[1] == '/':
+                        opts = parts[3].split(',')
+                        require(parts[2] == 'btrfs' and 'subvol=root' in opts and not any(o.startswith('subvolid=') for o in opts), 'fstab racine non standard')
+                        parts[3] = ','.join(f'subvol={SUB}' if o == 'subvol=root' else o for o in opts)
+                        count += 1
+                        line = '\t'.join(parts)
+                    elif parts[1] == '/home':
+                        line = '# ublue rescue: ' + line
+                lines.append(line)
+            require(count == 1, 'Entrée racine fstab ambiguë')
+            fstab.write_text('\n'.join(lines) + '\n')
+            DEST.mkdir(mode=0o755)
+            for path in (kernel, initramfs):
+                with path.open('rb') as src, (DEST / path.name).open('xb') as dst:
+                    shutil.copyfileobj(src, dst)
+                (DEST / path.name).chmod(0o600)
+            content = (f'title Fedora - Secours Universal Blue (mode texte)\nversion {version}\n'
+                       f'linux /ublue-rescue/{kernel.name}\ninitrd /ublue-rescue/{initramfs.name}\n'
+                       f'options {" ".join(args)}\ngrub_class fedora\n')
+            with ENTRY.open('x') as out:
+                out.write(content)
+            ENTRY.chmod(0o644)
+            sp.run(['restorecon', '-RF', str(DEST), str(ENTRY)], check=True)
+            sp.run(['sync', '-f', str(BOOT)], check=True)
+            sp.run(['sync', '-f', str(snap)], check=True)
+        finally:
+            pass  # Aucun effacement automatique du snapshot en cas d'échec.
+    finally:
+        if mounted:
+            sp.run(['umount', temp], check=True)
+        os.rmdir(temp)  # Jamais de suppression récursive d'un point de montage.
+    check()
+    print('[ OK ] Secours créé sans modifier le noyau par défaut ni le système actif.')
+    print('[WARN] Ne pas considérer le secours opérationnel avant un test de démarrage manuel.')
+
+try:
+    require(os.geteuid() == 0, 'Root requis')
+    require(run('findmnt', '-nro', 'FSTYPE', '--mountpoint', '/') == 'btrfs', 'Racine Btrfs requise')
+    require(run('findmnt', '-nro', 'FSROOT', '--mountpoint', '/') == '/root', 'Démarrer sur le sous-volume root principal')
+    require(run('findmnt', '-nro', 'FSTYPE', '--mountpoint', '/boot') == 'ext4', '/boot ext4 séparé requis')
+    for directory in (BOOT, BOOT / 'loader', BLS):
+        safe(directory, True)
+    active_args = Path('/proc/cmdline').read_text().split()
+    require(len([a for a in active_args if a.startswith('root=UUID=')]) == 1, 'UUID racine ambigu')
+    require([a for a in active_args if a.startswith('rootflags=')] == ['rootflags=subvol=root'], 'Paramètres racine active non standard')
+    present = [os.path.lexists(ENTRY), os.path.lexists(DEST), sub_exists()]
+    if all(present):
+        check()
+        print('[INFO] Secours existant conservé sans modification.')
+    elif any(present):
+        raise ValueError('Secours partiellement présent : aucun écrasement ni réparation automatique')
+    elif sys.argv[1] == 'check-rescue':
+        raise ValueError('Aucun secours existant')
+    else:
+        create()
+except (OSError, ValueError, sp.SubprocessError) as error:
+    print(f'[FAIL] {error}', file=sys.stderr)
+    if sys.argv[1] == 'create-rescue':
+        print('[WARN] Si la création a commencé, des fichiers partiels peuvent subsister ; ne rien supprimer automatiquement.', file=sys.stderr)
+    sys.exit(2)
+PYRESCUE
+}
+
+if [[ "$MODE" == check-rescue || "$MODE" == create-rescue ]]; then
+    if [[ "$MODE" == create-rescue ]]; then
+        info 'Création éventuelle du snapshot et des fichiers de secours ; aucun écrasement.'
+        read -r -p 'Taper SECOURS pour confirmer : ' answer </dev/tty || fail 'Terminal interactif requis.'
+        [[ "$answer" == SECOURS ]] || fail 'Création annulée.'
+        sudo -v
+    fi
+    sudo -n /usr/bin/true 2>/dev/null || fail 'Exécuter sudo -v puis relancer.'
+    rescue_tools
+    exit 0
+fi
+
+# ============================================================
+# Verrous DNF : lecture seule, vérification conservatrice
+# ============================================================
+if [[ "$MODE" == check-versionlocks ]]; then
+    section 'Verrous DNF5'
+    lock_rc=0
+    /usr/bin/python3 -I - <<'PYLOCK' || lock_rc=$?
+import fnmatch
+import pathlib
+import re
+import subprocess
+import sys
+import tomllib
+
+KERNELS = {'kernel', 'kernel-core', 'kernel-modules', 'kernel-modules-core',
+           'kernel-modules-extra', 'kernel-devel', 'kernel-devel-matched'}
+REQUIRED_KERNELS = {'kernel', 'kernel-core', 'kernel-modules', 'kernel-modules-core'}
+NVIDIA = set("""kmod-nvidia libnvidia-fbc nvidia-driver nvidia-driver-common
+nvidia-driver-cuda nvidia-driver-cuda-libs nvidia-driver-libs nvidia-kmod-common
+nvidia-libXNVCtrl nvidia-modprobe nvidia-persistenced nvidia-settings
+nvidia-xconfig xorg-x11-nvidia""".split())
+
+def run(*args):
+    return subprocess.check_output(args, text=True).strip()
+
+def norm(value):
+    return value if ':' in value else '0:' + value
+
+try:
+    path = pathlib.Path('/etc/dnf/versionlock.toml')
+    model = tomllib.loads(path.read_text())
+    if model.get('version') != '1.0':
+        raise ValueError('Format versionlock différent de 1.0')
+    release = run('uname', '-r')
+    active = '0:' + release.removesuffix('.x86_64')
+    inventory = {}
+    for row in run('rpm', '-qa', '--qf', '%{NAME} %{EPOCHNUM}:%{VERSION}-%{RELEASE} %{ARCH}\n').splitlines():
+        name, evr, arch = row.split()
+        if name in KERNELS | NVIDIA:
+            inventory.setdefault(name, set()).add(norm(evr))
+    failures = 0
+    for name in sorted(REQUIRED_KERNELS | NVIDIA | (KERNELS & inventory.keys())):
+        versions = inventory.get(name, set())
+        entries = [e for e in model.get('packages', []) if fnmatch.fnmatchcase(name, e['name'])]
+        permitted = set()
+        complex_rule = False
+        for entry in entries:
+            conditions = entry.get('conditions', [])
+            if (entry['name'] != name or len(conditions) != 1 or
+                conditions[0].get('key') != 'evr' or conditions[0].get('comparator') != '=' or
+                not re.fullmatch(r'(?:[0-9]+:)?[A-Za-z0-9._+~^-]+-[A-Za-z0-9._+~^-]+', str(conditions[0].get('value', '')))):
+                complex_rule = True
+                continue
+            permitted.add(norm(conditions[0]['value']))
+        # Anciennes versions du noyau peuvent rester autorisées uniquement si installées.
+        # Pour les bibliothèques NVIDIA, toutes les versions installées doivent correspondre.
+        required = {active} if name in REQUIRED_KERNELS or (name in KERNELS and active in versions) else versions
+        if (complex_rule or not versions or not permitted or
+                not required <= versions or not required <= permitted or not permitted <= versions or
+                (name in NVIDIA and len(versions) != 1)):
+            print(f'[WARN] {name}: installé={sorted(versions)}, autorisé={sorted(permitted)}' +
+                  (' ; règle complexe, revue manuelle nécessaire' if complex_rule else ''))
+            failures += 1
+        else:
+            print(f'[ OK ] {name}: {", ".join(sorted(permitted))}')
+    print('[INFO] Vérification statique des règles exactes ; ne démontre pas leur application par tous les gestionnaires de paquets.')
+    print('[INFO] nvidia-driver-selinux, firmware et kernel-tools ne sont pas inclus dans ce contrôle de synchronisation.')
+    sys.exit(1 if failures else 0)
+except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+    print(f'[FAIL] {error}', file=sys.stderr)
+    sys.exit(2)
+PYLOCK
+    exit "$lock_rc"
+fi
+
+# ============================================================
+# Préparer un lot de test, puis résoudre avec l'updater non privilégié
+# ============================================================
+# Initial installation reuses the already reviewed, pinned updater.
+# The Python helper is supplied as literal code from this installer.
+initial_helper() {
+    local action="$1" staging="$2" deps="$3"
+    local -a runner=(/usr/bin/python3 -I -)
+    if [[ "$action" == apply ]]; then runner=(sudo /usr/bin/python3 -I -); fi
+    "${runner[@]}" "$action" "$staging" "$deps" <<'PYINITIAL'
+"""Initial installation. Embedded in install-ublue-nvidia.
+Never imported from a user-controlled directory during privileged execution.
+"""
+import fcntl
+import hashlib
+import json
+import os
+import re
+import runpy
+import stat
+import subprocess as sp
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path('/usr/local/lib/ublue-nvidia')
+PINNED = {
+    'update-ublue-nvidia': '5a8b5b1fb28906c2c43e6daf6a2642dfaaafb8a978622524b10101ab0f60b32a',
+    'verify-ublue-module': '9ce146be1887a1b5ffeca808cb963c16afd1843a06fcd04618d30898f4e01dd6',
+    'cosign': '318a99ade4156a0c4113aa983b46c0a0830fa7896a096c63121ee47b610a94c6',
+}
+NEG = 'https://negativo17.org/repos/nvidia/fedora-45/x86_64/'
+SELINUX = 'nvidia-driver-selinux'
+EMPTY_LOCKS = 'version = "1.0"\n'
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def sha(path):
+    with path.open('rb') as f:
+        return hashlib.file_digest(f, 'sha256').hexdigest()
+
+
+def safe_root(path, directory=False):
+    st = path.lstat()
+    require((stat.S_ISDIR(st.st_mode) if directory else stat.S_ISREG(st.st_mode))
+            and st.st_uid == st.st_gid == 0 and not st.st_mode & 0o022,
+            f'Chemin root non conforme : {path}')
+
+
+def load_tools(apply):
+    # Check before importing/executing. For the actual transaction, never load
+    # the user's updater or verifier. The embedded helper itself is reviewed
+    # and explicitly authorized by the operator via sudo.
+    if apply:
+        for p in (Path('/'), Path('/usr'), Path('/usr/local'), ROOT.parent, ROOT):
+            safe_root(p, True)
+        for name, digest in PINNED.items():
+            p = ROOT / name
+            safe_root(p)
+            require(sha(p) == digest, f'Empreinte root incorrecte : {name}')
+        for p in (Path('/etc'), Path('/etc/pki'), Path('/etc/pki/ublue')):
+            safe_root(p, True)
+        for name in ('public_key.der', 'cosign.pub', 'RPM-GPG-KEY-slaanesh'):
+            safe_root(Path('/etc/pki/ublue') / name)
+        base = ROOT
+    else:
+        base = Path.home() / '.local/bin'
+        for name in ('update-ublue-nvidia', 'verify-ublue-module'):
+            require(sha(base / name) == PINNED[name], f'Outil local différent de la version examinée : {name}')
+    return runpy.run_path(str(base / 'update-ublue-nvidia'), run_name='ublue_initial_updater')
+
+
+def fresh(u, inventory):
+    protected = {n.rsplit('.', 1)[0] for n in u['NVIDIA']} | {'kmod-nvidia', SELINUX}
+    conflicts = sorted({n for n, _, _ in inventory if n in protected or n.startswith(
+        ('akmod-nvidia', 'kmod-nvidia-', 'xorg-x11-drv-nvidia'))})
+    require(not conflicts, 'Installation NVIDIA non vierge : ' + ', '.join(conflicts))
+    require(sp.run(['modinfo', 'nvidia'], stdout=sp.DEVNULL, stderr=sp.DEVNULL).returncode != 0
+            and not Path('/sys/module/nvidia').exists(), 'Module NVIDIA déjà présent ou chargé')
+
+
+def copy_downloads(source, target):
+    """Copy only regular, bounded RPM files to a private directory."""
+    target.mkdir()
+    dfd = os.open(source, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    total = 0
+    try:
+        names = sorted(os.listdir(dfd))
+        require(len(names) <= 256, 'Trop de dépendances téléchargées')
+        for name in names:
+            require(re.fullmatch(r'[A-Za-z0-9._+~^:-]+\.rpm', name), f'Nom RPM inattendu : {name}')
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dfd)
+            with os.fdopen(fd, 'rb') as src, (target / name).open('xb') as dst:
+                st = os.fstat(src.fileno())
+                require(stat.S_ISREG(st.st_mode) and 0 < st.st_size <= 512 * 1024**2,
+                        f'Dépendance non régulière ou trop volumineuse : {name}')
+                total += st.st_size
+                require(total <= 4 * 1024**3, 'Lot de dépendances supérieur à 4 Gio')
+                remaining = st.st_size
+                while remaining:
+                    b = src.read(min(remaining, 1024 * 1024))
+                    require(b, f'RPM tronqué : {name}')
+                    dst.write(b)
+                    remaining -= len(b)
+                require(not src.read(1), f'RPM agrandi pendant la copie : {name}')
+    finally:
+        os.close(dfd)
+    return sorted(target.glob('*.rpm'))
+
+
+def dnf_args(work):
+    return ['dnf5', '--no-plugins', '--setopt=disable_excludes=*',
+            '--setopt=installonly_limit=0', '--setopt=install_weak_deps=False',
+            '--setopt=localpkg_gpgcheck=False', '--setopt=gpgcheck=True',
+            f'--setopt=cachedir={work / "cache"}', f'--setopt=logdir={work}']
+
+
+def download_dependencies(u, manifest, paths, work, export):
+    # Only the SELinux companion is accepted from Negativo17; all other extra
+    # RPMs must authenticate against the Fedora 45 key, in isolated keyrings.
+    neg = work / 'negativo'; neg.mkdir()
+    sp.run(dnf_args(work) + ['--repo=ublue-initial-negativo',
+           '--repofrompath=ublue-initial-negativo,' + NEG,
+           '--setopt=ublue-initial-negativo.gpgcheck=True',
+           '--setopt=ublue-initial-negativo.gpgkey=file:///etc/pki/ublue/RPM-GPG-KEY-slaanesh',
+           'download', f'--destdir={neg}', SELINUX], check=True)
+    sel = sorted(neg.glob('*.rpm'))
+    require(len(sel) == 1, 'Un seul RPM SELinux attendu')
+    db = u['rpm_db'](work, 'negativo-initial-download', u['TRUST'] / 'RPM-GPG-KEY-slaanesh')
+    u['signed_rpm'](sel[0], db, '97f3008993e8909b')
+    require(u['identity'](sel[0])[::2] == (SELINUX, 'noarch'), 'RPM SELinux inattendu')
+    # Explicit NEVRA: a plain `install zstd` may keep an older installed CLI.
+    candidates = {line.strip() for line in sp.check_output(dnf_args(work) + ['--repo=fedora,updates',
+        'repoquery', '--available', '--latest-limit=1',
+        '--queryformat', '%{name}-%{evr}.%{arch}\n', 'zstd.x86_64'],
+        text=True).splitlines() if line.strip()}
+    require(len(candidates) == 1, 'Version zstd Fedora absente ou ambiguë')
+    zstd_spec = candidates.pop()
+    require(re.fullmatch(r'zstd-(?:[0-9]+:)?[A-Za-z0-9._+~^-]+\.x86_64', zstd_spec),
+            'NEVRA zstd inattendue')
+    libzstd_spec = 'lib' + zstd_spec
+    zstd_specs = [zstd_spec, libzstd_spec, libzstd_spec.removesuffix('x86_64') + 'i686']
+    export.mkdir(mode=0o700)
+    # DNF5 downloadonly downloads the solved set but runs no RPM transaction.
+    # It runs as the ordinary user, before sudo. No third-party repo is enabled.
+    sp.run(dnf_args(work) + ['--repo=fedora,updates', '--assumeyes', f'--setopt=destdir={export}', 'install',
+           '--no-allow-downgrade', '--downloadonly',
+           *zstd_specs, *map(str, paths + sel)], check=True)
+    # DNF may or may not copy local inputs to destdir; do not accept duplicate
+    # identities unless their bytes are exactly the authenticated input.
+    for p in sel:
+        target = export / p.name
+        if target.exists():
+            require(sha(target) == sha(p), 'Copie SELinux différente')
+        else:
+            target.write_bytes(p.read_bytes())
+
+
+def verify_dependencies(u, raw, base, manifest, work):
+    fed = u['rpm_db'](work, 'fedora-extra-keyring', u['FEDORA_KEY'])
+    neg = u['rpm_db'](work, 'negativo-extra-keyring', u['TRUST'] / 'RPM-GPG-KEY-slaanesh')
+    base_map = {u['identity'](p): sha(p) for p in base}
+    names = {x[0] for x in base_map}
+    seen = set(); result = []; sel = 0
+    for p in raw:
+        # Skip exact byte-for-byte copies of previously authenticated inputs,
+        # including the unsigned generic kmod from the signed OCI image.
+        checksum = sha(p)
+        if checksum in base_map.values():
+            continue
+        # A filename selects which isolated keyring may authenticate a file.
+        # The signed RPM identity must then match the permitted source.
+        is_sel = p.name.startswith(SELINUX + '-') or p.name == SELINUX + '.rpm'
+        if is_sel:
+            u['signed_rpm'](p, neg, '97f3008993e8909b')
+        else:
+            u['signed_rpm'](p, fed)
+        name, evr, arch = ident = u['identity'](p)
+        require(arch in {'x86_64', 'i686', 'noarch'}, f'Architecture inattendue : {ident}')
+        require(name not in names and ident not in seen, f'Doublon ou remplacement du lot signé : {ident}')
+        if is_sel:
+            require(name == SELINUX and arch == 'noarch' and sel == 0, 'Paquet SELinux ambigu')
+            sel += 1
+        else:
+            require(not (name.startswith(('akmod-nvidia', 'kmod-nvidia', 'xorg-x11-drv-nvidia', 'nvidia-driver'))),
+                    f'Pilote concurrent refusé : {name}')
+            if name in u['KERNELS']:
+                require(evr == manifest['kernel_evr'] and arch == 'x86_64', f'Kernel supplémentaire incompatible : {ident}')
+        seen.add(ident); result.append(p)
+    require(sel == 1, 'Compagnon NVIDIA SELinux signé manquant')
+    return result
+
+
+def lock_content(u, original, before, paths, manifest):
+    kernel_items = {x for x in before if x[0] in u['KERNELS']}
+    incoming = {u['identity'](p) for p in paths}
+    # kernel-devel-matched is not installonly; do not retain its replaced EVR.
+    replaced_names = {x[0] for x in incoming if x[0] == 'kernel-devel-matched'}
+    kernel_items = {x for x in kernel_items if x[0] not in replaced_names}
+    driver_names = {n.rsplit('.', 1)[0] for n in u['NVIDIA']} | {'kmod-nvidia'}
+    wanted = kernel_items | {x for x in incoming if x[0] in u['KERNELS'] | driver_names}
+    model = __import__('tomllib').loads(original)
+    require(model.get('version') == '1.0', 'Format versionlock inattendu')
+    # Fresh install: refuse pre-existing rules for these packages instead of
+    # silently carrying old incompatible locks; unrelated exact rules survive.
+    import fnmatch
+    for entry in model.get('packages', []):
+        require(not any(fnmatch.fnmatchcase(n, entry['name']) for n, _, _ in wanted),
+                f'Verrou existant pour {entry["name"]} : installation initiale à examiner')
+    return u['updated_locks'](original, wanted)
+
+
+def print_plan(items, manifest):
+    print(f'Cible : {manifest["target_kernel"]} / NVIDIA {manifest["driver_version"]}', flush=True)
+    for action, (name, evr, arch) in items:
+        print(f'  {action}  {name}-{evr}.{arch}')
+
+
+def apply_initial(u, manifest, paths, tx, before):
+    # Caller holds the updater's DNF lock and the maintenance lock. Reuse its
+    # backup, boot-entry preservation, module verification, and failure journal.
+    target = manifest['target_kernel']; locks = u['LOCKS']; state = u['STATE']; boot = u['BOOT']
+    safe_root(locks.parent, True)
+    existed = os.path.lexists(locks)
+    if existed:
+        safe_root(locks)
+    original = locks.read_text() if existed else EMPTY_LOCKS
+    mode = stat.S_IMODE(locks.stat().st_mode) if existed else 0o644
+    contents = lock_content(u, original, before, paths, manifest)
+    def unchanged():
+        return (os.path.lexists(locks) == existed and (not existed or locks.read_text() == original))
+    u['check_offline']()
+    u['check_zstd_runtime']()
+    print('[INFO] Le secours doit avoir été démarré et vérifié dans cette VM avant de continuer.')
+    with open('/dev/tty', 'w') as tty:
+        tty.write(f'Taper INSTALLER VM {target} pour appliquer : '); tty.flush()
+    with open('/dev/tty', 'r') as tty:
+        require(tty.readline().strip() == f'INSTALLER VM {target}', 'Installation annulée')
+    with u['system_umask']():
+        require(tx.test() == tx.TransactionRunResult_SUCCESS, 'Test de transaction RPM échoué')
+    require(u['installed']() == before and unchanged(), 'Système ou versionlocks modifiés')
+    folder, saved, options, roots, default = u['backup'](original, target)
+    records = u['capture_bls'](saved)
+    # The initial driver needs the known nouveau/nova-core blacklist only on
+    # the new normal entry. Existing entries (especially rescue) are preserved.
+    args = options.split()
+    blocked = {m for a in args if a.startswith('rd.driver.blacklist=')
+               for m in a.partition('=')[2].split(',')}
+    missing = {'nouveau', 'nova-core'} - blocked
+    if missing:
+        args.append('rd.driver.blacklist=' + ','.join(sorted(missing)))
+    target_options = ' '.join(args)
+    (folder / 'initial-versionlock-absent').write_text('yes\n' if not existed else 'no\n')
+    require(unchanged(), 'Versionlock modifié pendant la sauvegarde')
+    u['atomic_write'](state / 'incomplete', str(folder).encode(), 0o600)
+    try:
+        tx.set_description('Initial Universal Blue NVIDIA install (VM validation)')
+        with u['system_umask']():
+            result = tx.run()
+        require(result == tx.TransactionRunResult_SUCCESS, 'Transaction DNF échouée')
+        require({u['identity'](p) for p in paths} <= u['installed'](), 'Inventaire final incomplet')
+        require(unchanged(), 'Versionlock modifié pendant la transaction')
+        u['atomic_write'](locks, contents.encode(), mode)
+        # Explicitly rebuild only the target initramfs. Never sign/recompile.
+        u['restore_bls'](records)
+        u['check_zstd_runtime']()
+        with u['system_umask']():
+            u['run']('depmod', '-a', target, capture=False)
+            u['run']('dracut', '--force', '--kver', target, capture=False)
+        u['run']('lsinitrd', boot / f'initramfs-{target}.img')
+        u['disk_modules'](manifest)
+        # A fresh system may already run the target kernel. Permit only the
+        # explicit blacklist addition on its existing normal entry.
+        existing_target = [p for p in records if u['bls_fields'](p).get('linux') == [f'/vmlinuz-{target}']]
+        if existing_target and target_options != options:
+            require(len(existing_target) == 1, 'Entrée cible existante ambiguë')
+            entry = existing_target[0]
+            data, entry_mode = records[entry]
+            require(sha(entry) == saved[entry], 'Entrée cible altérée avant modification')
+            edited, count = re.subn(r'(?m)^options[ 	]+.*$', lambda _: f'options {target_options}', data.decode())
+            require(count == 1, 'Options BLS cible ambiguës')
+            u['atomic_write'](entry, edited.encode(), entry_mode)
+            saved[entry] = sha(entry)
+        u['verify_boot'](target, saved, target_options, roots, configure=True)
+        u['run']('grubby', '--set-default', boot / f'vmlinuz-{target}', capture=False)
+        u['verify_boot'](target, saved, target_options, roots)
+        u['run']('sync', '-f', boot)
+        u['atomic_write'](state / 'expected.json', json.dumps({
+            'target_kernel': target, 'driver_version': manifest['driver_version'],
+            'boot_id': Path('/proc/sys/kernel/random/boot_id').read_text().strip(),
+        }).encode(), 0o644)
+        (state / 'incomplete').unlink()
+        u['run']('sync', '-f', state)
+    except (Exception, KeyboardInterrupt):
+        u['rescue_on_failure'](records, saved)
+        print(f'[FAIL] Transaction potentiellement partielle. Reprise depuis {folder}.', file=sys.stderr)
+        raise
+    print('[ OK ] Installation initiale et verrous créés. Redémarrer la VM manuellement.')
+
+
+def main():
+    mode, staging, deps = sys.argv[1:]
+    apply = mode == 'apply'
+    require(mode in {'plan', 'apply'}, 'Mode inconnu')
+    require((os.geteuid() == 0) == apply, 'Privilèges incorrects')
+    if apply:
+        os.umask(0o077)
+        os.environ.clear(); os.environ.update(PATH='/usr/sbin:/usr/bin', LC_ALL='C', HOME='/root')
+        require(sp.run(['systemd-detect-virt', '--vm', '--quiet']).returncode == 0,
+                'Première installation réelle réservée à une VM')
+    else:
+        os.environ['LC_ALL'] = 'C'
+    u = load_tools(apply)
+    u['verify_platform']()
+    inventory = u['installed'](); fresh(u, inventory)
+    from contextlib import ExitStack
+    with ExitStack() as stack:
+        if apply:
+            if not u['STATE'].exists():
+                u['STATE'].mkdir(mode=0o755)
+                u['STATE'].chmod(0o755)
+            safe_root(u['STATE'], True)
+            u['check_offline']()
+            lock = stack.enter_context((u['STATE'] / 'maintenance.lock').open('a'))
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            require(not (u['STATE'] / 'incomplete').exists(), 'Tentative précédente à examiner')
+        work = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix='ublue-initial-', dir='/var/tmp')))
+        manifest, paths = u['read_stage'](Path(staging), work)
+        require(manifest['test_mode'] is True, 'Lot initial de test attendu')
+        u['verify_bundle'](manifest, paths, work, apply)
+        # In plan: fetch exact kernel via the existing verified downloader.
+        # In apply: use the same verified function; never accept an arbitrary kernel.
+        paths += u['kernel_packages'](manifest, work)
+        if not apply:
+            download_dependencies(u, manifest, paths, work, Path(deps))
+        extra = copy_downloads(Path(deps), work / 'extra-rpms')
+        paths += verify_dependencies(u, extra, paths, manifest, work)
+        require(u['installed']() == inventory, 'Inventaire RPM modifié pendant la préparation')
+        base, tx, items = u['resolve'](paths, inventory, work, apply, manifest['target_kernel'])
+        fresh(u, u['installed']())
+        print_plan(items, manifest)
+        require(not tx.empty(), 'Transaction initiale vide inattendue')
+        if apply:
+            apply_initial(u, manifest, paths, tx, inventory)
+        else:
+            print('[ OK ] Plan DNF local validé avec dépendances signées ; aucun RPM installé.')
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (OSError, ValueError, RuntimeError, sp.SubprocessError, KeyError, TypeError,
+            IndexError, EOFError, KeyboardInterrupt) as error:
+        print(f'[FAIL] {error}', file=sys.stderr)
+        sys.exit(2)
+PYINITIAL
+}
+
+if [[ "$MODE" == check-initial-disk ]]; then
+    section 'Vérification des modules sur disque (VM ou matériel réel)'
+    [[ ! -e /var/lib/ublue-nvidia/incomplete ]] || fail 'Une transaction interrompue est à examiner.'
+    expected=/var/lib/ublue-nvidia/expected.json
+    [[ -f "$expected" && ! -L "$expected" ]] || fail 'Aucune cible installée enregistrée.'
+    current=$(uname -r)
+    target=$(jq -er '.target_kernel' "$expected") || fail 'Cible invalide.'
+    driver=$(jq -er '.driver_version' "$expected") || fail 'Version cible invalide.'
+    boot_id=$(jq -er '.boot_id' "$expected") || fail 'ID de démarrage invalide.'
+    [[ "$current" == "$target" && "$(cat /proc/sys/kernel/random/boot_id)" != "$boot_id" ]] || fail 'Démarrer sur le noyau cible après installation.'
+    paths=()
+    for module in "${MODULES[@]}"; do
+        path=$(modinfo -k "$current" -n "$module") || fail "Module absent : $module"
+        [[ -f "$path" && "$(modinfo -F vermagic "$path" | cut -d' ' -f1)" == "$current" && "$(modinfo -F version "$path")" == "$driver" ]] || fail "Module incompatible : $module"
+        paths+=("$path")
+    done
+    "$BIN_DIR/verify-ublue-module" "${paths[@]}" || fail 'Signature invalide.'
+    success "Cinq modules signés compatibles : $current / NVIDIA $driver."
+    info 'Contrôle sur disque uniquement ; ne prouve ni le chargement du GPU ni le fonctionnement de Fortnite.'
+    exit 0
+fi
+
+if [[ "$MODE" == apply-install ]] || { [[ "$MODE" == plan-install ]] && ! rpm -q kmod-nvidia >/dev/null 2>&1; }; then
+    section 'Installation initiale NVIDIA (VM uniquement)'
+    free_kib=$(df -Pk /var/tmp | awk 'END {print $4}')
+    [[ "$free_kib" =~ ^[0-9]+$ ]] && (( free_kib >= 8 * 1024 * 1024 )) || fail 'Moins de 8 Gio disponibles dans /var/tmp.'
+    if [[ "$MODE" == apply-install ]]; then
+        systemd-detect-virt --vm --quiet || fail 'Installation initiale réelle réservée à une VM de test.'
+        sudo -v
+        sudo /usr/bin/python3 -I - <<'PYPREFLIGHT' || fail 'Prévalidation refusée. Aucune transaction RPM exécutée.'
+import os
+from pathlib import Path
+import shutil
+import sys
+if any(os.path.lexists(p) for p in ('/system-update', '/etc/system-update',
+        '/var/lib/dnf/offline/offline-transaction-state.toml',
+        '/usr/lib/sysimage/libdnf5/offline/offline-transaction-state.toml',
+        '/var/lib/PackageKit/prepared-update')):
+    sys.exit('Transaction hors ligne en attente : sudo dnf5 offline status ; annuler si approprié avec sudo dnf5 offline clean')
+if Path('/var/lib/ublue-nvidia/incomplete').exists():
+    sys.exit('Tentative précédente à examiner : ne pas relancer')
+if shutil.disk_usage('/').free < 5 * 1024**3 or shutil.disk_usage('/boot').free < 512 * 1024**2:
+    sys.exit('Espace libre insuffisant : racine 5 Gio, /boot 512 Mio minimum')
+PYPREFLIGHT
+    fi
+    if [[ "$MODE" == apply-install ]]; then
+        systemd-detect-virt --vm --quiet || fail 'Installation initiale réelle réservée à une VM de test.'
+    fi
+    if rpm -q kmod-nvidia >/dev/null 2>&1; then fail 'NVIDIA déjà installé : aucune réinstallation.'; fi
+    for tool in check-ublue-nvidia update-ublue-nvidia verify-ublue-module; do
+        [[ -x "$BIN_DIR/$tool" ]] || fail "Outil absent : $BIN_DIR/$tool"
+    done
+    TMP_DIR=$(mktemp -d /var/tmp/ublue-install.XXXXXXXX)
+    export XDG_CACHE_HOME="$TMP_DIR/cache"
+    rc=0
+    "$BIN_DIR/check-ublue-nvidia" --stage-initial || rc=$?
+    [[ "$rc" == 3 ]] || fail "Préparation initiale interrompue (code $rc)."
+    shopt -s nullglob
+    stages=("$XDG_CACHE_HOME"/ublue-nvidia/staging.*)
+    (( ${#stages[@]} == 1 )) || fail 'Lot unique attendu.'
+    initial_helper plan "${stages[0]}" "$TMP_DIR/dependencies" || fail 'Plan initial refusé ; aucun RPM installé.'
+    if [[ "$MODE" == apply-install ]]; then
+        sudo -v
+        initial_helper apply "${stages[0]}" "$TMP_DIR/dependencies" || fail 'Installation refusée ou interrompue ; consulter le journal avant tout nouvel essai.'
+    fi
+    exit 0
+fi
+
+if [[ "$MODE" == plan-install ]]; then
+    section 'Préparation et simulation NVIDIA'
+    for tool in check-ublue-nvidia update-ublue-nvidia verify-ublue-module; do
+        [[ -x "$BIN_DIR/$tool" ]] || fail "Outil absent : $BIN_DIR/$tool"
+    done
+    TMP_DIR=$(mktemp -d /var/tmp/ublue-install.XXXXXXXX)
+    export XDG_CACHE_HOME="$TMP_DIR/cache"
+    if rpm -q kmod-nvidia >/dev/null 2>&1; then
+        info 'Installation existante : simulation du lot courant ou candidat (mode test).'
+        stage_arg=--stage-test
+    else
+        info 'Installation initiale : lot de test exclusivement.'
+        stage_arg=--stage-initial
+    fi
+    rc=0
+    "$BIN_DIR/check-ublue-nvidia" "$stage_arg" || rc=$?
+    [[ "$rc" == 0 || "$rc" == 3 ]] || fail "Préparation interrompue (code $rc)."
+    shopt -s nullglob
+    stages=("$XDG_CACHE_HOME"/ublue-nvidia/staging.*)
+    (( ${#stages[@]} == 1 )) || fail 'Lot unique attendu.'
+    # Le manifeste test_mode empêche l'application par l'updater existant.
+    jq -e '.test_mode == true' "${stages[0]}/manifest.json" >/dev/null || fail 'Lot non marqué test.'
+    info 'Simulation DNF locale uniquement : les dépendances initiales non présentes peuvent bloquer le plan.'
+    "$BIN_DIR/update-ublue-nvidia" --dry-run --staging "${stages[0]}" || fail 'Plan non résolu ; aucune installation exécutée.'
+    success 'Simulation terminée. Aucun RPM installé.'
+    exit 0
+fi
+
+section 'Dépendances'
+MISSING_PACKAGES=()
+for package in "${PACKAGES[@]}"; do
+    if rpm -q "$package" >/dev/null 2>&1; then success "$package"; else warn "$package : absent"; MISSING_PACKAGES+=("$package"); fi
+done
+if (( ${#MISSING_PACKAGES[@]} )); then
+    if [[ "$MODE" == install ]]; then
+        (umask 022; sudo /usr/bin/dnf install "${MISSING_PACKAGES[@]}")
+        for package in "${MISSING_PACKAGES[@]}"; do rpm -q "$package" >/dev/null || fail "Dépendance absente : $package"; done
+        MISSING_PACKAGES=()
+        success 'Dépendances RPM installées.'
+    else
+        ISSUES=$((ISSUES+1))
+        if [[ "$MODE" == dry-run ]]; then printf 'Commande prévue : sudo dnf install'; printf ' %q' "${MISSING_PACKAGES[@]}"; printf '\n'; fi
+    fi
+fi
+if command -v cosign >/dev/null 2>&1 && cosign version >/dev/null 2>&1; then
+    success "Cosign : $(command -v cosign)"
+else
+    if [[ "$MODE" == install ]]; then
+        [[ ! -e "$BIN_DIR/cosign" && ! -L "$BIN_DIR/cosign" ]] || fail 'Cosign présent mais non fonctionnel : ne sera pas écrasé.'
+        mkdir -p "$BIN_DIR"
+        TMP_DIR=$(mktemp -d /var/tmp/ublue-install.XXXXXXXX)
+        curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+            --output "$TMP_DIR/cosign" 'https://github.com/sigstore/cosign/releases/download/v3.1.6/cosign-linux-amd64'
+        printf '%s  %s\n' '318a99ade4156a0c4113aa983b46c0a0830fa7896a096c63121ee47b610a94c6' "$TMP_DIR/cosign" | sha256sum -c --status || fail 'Empreinte Cosign inattendue.'
+        # Atomic publication without replacing an existing user file.
+        /usr/bin/python3 -I - "$TMP_DIR/cosign" "$BIN_DIR/cosign" <<'PYCOSIGN'
+import os, shutil, sys
+from pathlib import Path
+src, dst = map(Path, sys.argv[1:])
+with src.open('rb') as i, dst.open('xb') as o:
+    shutil.copyfileobj(i, o)
+    os.fchmod(o.fileno(), 0o755)
+PYCOSIGN
+        rm -rf -- "$TMP_DIR"; TMP_DIR=""
+        export PATH="$BIN_DIR:$PATH"
+        success 'Cosign v3.1.6 installé dans le HOME, digest épinglé vérifié.'
+    else
+        issue 'Cosign absent ou non fonctionnel.'
+    fi
+fi
+
+section 'Secure Boot'
+if command -v mokutil >/dev/null 2>&1; then
+    SB_STATE=$(mokutil --sb-state 2>&1) || fail 'Impossible de vérifier Secure Boot.'
+    grep -q '^SecureBoot enabled' <<< "$SB_STATE" || fail 'Secure Boot doit être activé.'
+    success 'Secure Boot activé.'
+else
+    issue 'mokutil indisponible.'
+fi
+
+verify_key() { [[ -f "$1" && ! -L "$1" ]] && printf '%s  %s\n' "$2" "$1" | sha256sum --check --status; }
+prepare_key() {
+    local destination="$1" url="$2" expected="$3" name="$4" temporary
+    if [[ -e "$destination" || -L "$destination" ]]; then
+        verify_key "$destination" "$expected" || fail "Empreinte incorrecte ou lien symbolique : $name"
+        success "$name : empreinte valide."
+        return
+    fi
+    if [[ "$MODE" != install ]]; then
+        issue "$name : absent."
+        [[ "$MODE" != dry-run ]] || info "Téléchargement prévu : $url"
+        return
+    fi
+    temporary="$TMP_DIR/${destination##*/}"
+    curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --retry 3 --output "$temporary" "$url"
+    verify_key "$temporary" "$expected" || fail "Empreinte incorrecte : $name"
+    sudo /usr/bin/install -d -o root -g root -m 755 "$TRUST_DIR"
+    sudo /usr/bin/install -o root -g root -m 644 "$temporary" "$destination"
+    verify_key "$destination" "$expected" || fail "Vérification après installation : $name"
+    success "$name : installé et vérifié."
+}
+section 'Clés de confiance'
+if [[ "$MODE" == install ]]; then TMP_DIR=$(mktemp -d /var/tmp/ublue-install.XXXXXXXX); fi
+KEY="$TRUST_DIR/public_key.der"
+prepare_key "$KEY" 'https://raw.githubusercontent.com/ublue-os/akmods/main/certs/public_key.der' '4e5c68474cb133fd8984d9599762cece9100c3e6cd8a9709aeaabd85dd9e70d1' 'Certificat Universal Blue'
+prepare_key "$TRUST_DIR/cosign.pub" 'https://raw.githubusercontent.com/ublue-os/main/main/cosign.pub' 'af78ecfda6eb21c35195af3739341715e9cfc3f2f5911dd9c10b0670547bf6e8' 'Clé Cosign'
+prepare_key "$TRUST_DIR/RPM-GPG-KEY-slaanesh" 'https://negativo17.org/repos/RPM-GPG-KEY-slaanesh' 'cd037a2d00bd3126e808d53921e28ca7bafabc1834abd675d4ad4b5b4d850f49' 'Clé GPG Negativo17'
+
+section 'Machine Owner Key'
+MOK_ENROLLED=0
+if [[ -f "$KEY" ]] && command -v mokutil >/dev/null 2>&1; then
+    KEY_STATE=$(mokutil --test-key "$KEY" 2>&1 || true)
+    if grep -Fq 'is already enrolled' <<< "$KEY_STATE"; then
+        MOK_ENROLLED=1; success 'Certificat Universal Blue enregistré.'
+    elif grep -Fq 'is already in the enrollment request' <<< "$KEY_STATE"; then
+        issue 'Enregistrement MOK en attente de validation au redémarrage.'
+        [[ "$MODE" != install ]] || exit 5
+    else
+        issue 'Certificat Universal Blue non enregistré ou état indéterminé.'
+        if [[ "$MODE" == install ]]; then
+            info 'Choisir un mot de passe MOK temporaire.'
+            sudo /usr/bin/mokutil --import "$KEY"
+            info 'Redémarrer : Enroll MOK > Continue > Yes > mot de passe > Reboot.'
+            exit 5
+        fi
+    fi
+else issue 'Enregistrement MOK non vérifiable.'; fi
+
+if [[ "$MODE" == install ]]; then
+    (( MOK_ENROLLED == 1 && ${#MISSING_PACKAGES[@]} == 0 && ISSUES == 0 )) || fail 'Préparation incomplète.'
+    success 'Dépendances et clés préparées, MOK enregistré.'
+    info 'Suite : --deploy-tools, --create-rescue, puis --plan-install.'
+    info 'Aucun RPM NVIDIA installé par cette commande.'
+    exit 0
+fi
+
+section 'Pilotes NVIDIA'
+NVIDIA_READY=0
+DRIVER_VERSION=$(modinfo -F version nvidia 2>/dev/null || true)
+DRIVER_SIGNER=$(modinfo -F signer nvidia 2>/dev/null || true)
+info "Version : ${DRIVER_VERSION:-absente}"
+info "Signataire : ${DRIVER_SIGNER:-inconnu}"
+if [[ "$DRIVER_SIGNER" == 'ublue kernel' ]] && (( MOK_ENROLLED )); then
+    MODULE_FILES=()
+    for module in "${MODULES[@]}"; do
+        module_path=$(modinfo -n "$module" 2>/dev/null) || fail "Module absent : $module"
+        [[ -f "$module_path" ]] || fail "Fichier absent : $module_path"
+        MODULE_FILES+=("$module_path")
+    done
+    [[ -x "$BIN_DIR/verify-ublue-module" ]] || fail 'Vérificateur de modules absent.'
+    "$BIN_DIR/verify-ublue-module" "${MODULE_FILES[@]}" || fail 'Signature de module invalide.'
+    if nvidia-smi >/dev/null 2>&1 && [[ -r /sys/module/nvidia/version ]] && [[ "$(cat /sys/module/nvidia/version)" == "$DRIVER_VERSION" ]]; then
+        NVIDIA_READY=1; success 'Modules NVIDIA signés et vérifiés ; pilote opérationnel.'
+    else issue 'Pilote installé mais non opérationnel ou version chargée différente.'; fi
+elif [[ -n "$DRIVER_VERSION" ]]; then issue 'Autre pilote NVIDIA installé. Aucune migration automatique.'
+else issue 'Aucun module NVIDIA installé.'; fi
+
+section 'Environnement de secours'
+# Ne jamais demander un mot de passe dans les modes de contrôle.
+SUDO_READY=0
+if sudo -n /usr/bin/true 2>/dev/null; then SUDO_READY=1; fi
+check_path() {
+    local path="$1"
+    if [[ -e "$path" ]]; then success "$path"
+    elif (( SUDO_READY )); then
+        if sudo -n /usr/bin/test -e "$path"; then success "$path (vérifié avec sudo)"; else issue "$path : absent ou inaccessible même avec sudo"; fi
+    else issue "$path : absent ou non vérifiable (sudo -v puis relancer)"; fi
+}
+check_path /boot/loader/entries/ublue-rescue.conf
+check_path /boot/ublue-rescue
+check_path /etc/dnf/versionlock.toml
+if (( SUDO_READY )); then
+    if subvolumes=$(sudo -n /usr/bin/btrfs subvolume list / 2>/dev/null); then
+        if grep -Eq ' path root-ublue-rescue$' <<< "$subvolumes"; then success 'Sous-volume Btrfs de secours présent.'; else issue 'Sous-volume Btrfs de secours absent.'; fi
+    else issue 'Impossible de lister les sous-volumes Btrfs.'; fi
+else issue 'Sous-volume de secours non vérifiable (sudo -v puis relancer).'; fi
+info 'Présence uniquement : contenu BLS, démarrage du secours et versionlocks non validés.'
+
+section 'Scripts privilégiés'
+if (( SUDO_READY )); then
+    # Vérifier la chaîne de répertoires et les fichiers sans suivre les liens.
+    root_safe() {
+        local path="$1" meta owner perms kind
+        meta=$(sudo -n /usr/bin/stat -c '%u %a %F' -- "$path" 2>/dev/null) || return 1
+        read -r owner perms kind <<< "$meta"
+        [[ "$owner" == 0 && "$perms" =~ ^[0-7]{3,4}$ && "$kind" != 'symbolic link' ]] || return 1
+        (( (8#$perms & 022) == 0 ))
+    }
+    ROOT_SAFE=1
+    for path in / /usr /usr/local /usr/local/lib "$ROOT_BIN"; do
+        if ! root_safe "$path" || ! sudo -n /usr/bin/test -d "$path"; then ROOT_SAFE=0; break; fi
+    done
+    if (( ROOT_SAFE )); then
+        for name in update-ublue-nvidia verify-ublue-module cosign; do
+            path="$ROOT_BIN/$name"
+            if root_safe "$path" && sudo -n /usr/bin/test -f "$path" && sudo -n /usr/bin/test -x "$path"; then success "$path : permissions contrôlées"; else issue "$path : absent ou permissions non conformes"; fi
+        done
+        info 'Provenance et contenu des copies root à valider séparément.'
+    else issue "$ROOT_BIN : absent ou chaîne de permissions non conforme."; fi
+else issue 'Copies root non vérifiables (sudo -v puis relancer).'; fi
+
+section 'Résumé'
+if (( NVIDIA_READY )); then success 'Pilote Universal Blue déjà opérationnel. Aucune réinstallation nécessaire.'; fi
+if (( ISSUES == 0 )); then success 'Contrôles implémentés réussis.'; else warn "$ISSUES prérequis ou contrôles à compléter."; fi
+if [[ "$MODE" == install ]]; then
+    info 'Préparation uniquement : aucun RPM NVIDIA, secours ou script root déployé.'
+else info 'Aucun fichier système modifié par ce mode.'; fi
+(( ISSUES == 0 )) || exit 1

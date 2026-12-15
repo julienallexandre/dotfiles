@@ -334,6 +334,100 @@ def approve_plan(items, inputs, before, reinstall=None):
                         for n, v, a in new), f"Remplacement sans mise à niveau : {name}.{arch}")
 
 
+@contextlib.contextmanager
+def system_umask():
+    # RPM scriptlets and system tools must not inherit private staging mode.
+    old = os.umask(0o022)
+    try:
+        yield
+    finally:
+        os.umask(old)
+
+
+def check_zstd_inventory(inventory):
+    cli = {evr for name, evr, arch in inventory if name == "zstd" and arch == "x86_64"}
+    libs = {evr for name, evr, arch in inventory if name == "libzstd" and arch == "x86_64"}
+    require(len(cli) == 1 and cli == libs, "Versions zstd/libzstd x86_64 incohérentes")
+    require(all(evr in cli for name, evr, arch in inventory if name == "libzstd"),
+            "Versions libzstd multilib incohérentes")
+
+
+def check_zstd_plan(before, items):
+    final = set(before)
+    for kind, item in items:
+        if kind == dnf.transaction.TransactionItemAction_REPLACED:
+            final.discard(item)
+        elif kind in {dnf.transaction.TransactionItemAction_INSTALL,
+                      dnf.transaction.TransactionItemAction_UPGRADE,
+                      dnf.transaction.TransactionItemAction_REINSTALL}:
+            final.add(item)
+    check_zstd_inventory(final)
+
+
+def check_zstd_runtime():
+    check_zstd_inventory(installed())
+    run("zstd", "--version")
+
+
+def check_offline():
+    require(not any(os.path.lexists(p) for p in
+                    ("/system-update", "/etc/system-update",
+                     "/var/lib/dnf/offline/offline-transaction-state.toml",
+                     "/usr/lib/sysimage/libdnf5/offline/offline-transaction-state.toml",
+                     "/var/lib/PackageKit/prepared-update")),
+            "Transaction hors ligne en attente : vérifier sudo dnf5 offline status ; "
+            "si elle doit être annulée, sudo dnf5 offline clean")
+
+
+def capture_bls(saved):
+    records = {}
+    for path, digest in saved.items():
+        if path.parent == BLS and path.suffix == ".conf":
+            info = path.lstat()
+            require(stat.S_ISREG(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o022,
+                    f"Entrée BLS non sûre : {path}")
+            data = path.read_bytes()
+            require(hashlib.sha256(data).hexdigest() == digest, f"BLS modifiée : {path}")
+            records[path] = (data, stat.S_IMODE(info.st_mode))
+    require(BLS / "ublue-rescue.conf" in records, "Secours non sauvegardé")
+    return records
+
+
+def restore_bls(records):
+    # Only options rewrites are accepted on existing entries. Restore exactly
+    # their reviewed bytes; unexpected other changes still abort the operation.
+    def without_options(data):
+        return [line for line in data.splitlines(keepends=True)
+                if not re.match(rb"^options[ \t]+", line)]
+    for path, (data, mode) in records.items():
+        info = path.lstat()
+        require(stat.S_ISREG(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o022,
+                f"Entrée BLS non sûre : {path}")
+        actual = path.read_bytes()
+        if actual != data or stat.S_IMODE(info.st_mode) != mode:
+            require(without_options(actual) == without_options(data),
+                    f"Modification BLS inattendue hors options : {path}")
+            atomic_write(path, data, mode)
+            print(f"Entrée BLS restaurée : {path}", flush=True)
+
+
+def rescue_on_failure(records, saved):
+    # The journal stays incomplete even if rescue is restored. Do not retry blindly.
+    try:
+        rescue = BLS / "ublue-rescue.conf"
+        data, mode = records[rescue]
+        atomic_write(rescue, data, mode)
+        fields = bls_fields(rescue)
+        for key in ("linux", "initrd"):
+            path = BOOT / fields[key][0].split()[0].lstrip("/")
+            require(path in saved and path.is_file() and sha(path) == saved[path],
+                    f"Fichier de secours altéré : {path}")
+        run("grubby", "--set-default", BOOT / fields["linux"][0].lstrip("/"), capture=False)
+        run("sync", "-f", BOOT)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, KeyError) as error:
+        print(f"Secours non confirmé : {error}. NE PAS REDÉMARRER.", file=sys.stderr)
+
+
 def resolve(paths, before, work, apply=False, target=None):
     base = dnf.base.Base()
     base.load_config()
@@ -350,7 +444,7 @@ def resolve(paths, before, work, apply=False, target=None):
     config.localpkg_gpgcheck = False
     base.setup()
     if apply:
-        require(base.lock_system_repo(dnf.utils.LockAccess_WRITE, dnf.utils.LockBlocking_NON_BLOCKING),
+        require(base.lock_system_repo(),
                 "Une autre transaction DNF est en cours")
         require(installed() == before, "RPMDB modifiée depuis la préparation")
     base.get_repo_sack().load_repos(dnf.repo.Repo.Type_SYSTEM)
@@ -377,6 +471,7 @@ def resolve(paths, before, work, apply=False, target=None):
                 pkg.get_arch())
         items.append((entry.get_action(), item))
     approve_plan(items, inputs, before, reinstall)
+    check_zstd_plan(before, items)
     return base, tx, items
 
 
@@ -444,8 +539,14 @@ def boot_state(target):
             "/boot ext4 séparé requis")
     rescue = BLS / "ublue-rescue.conf"
     fields = bls_fields(rescue)
-    require("rootflags=subvol=root-ublue-rescue" in fields["options"][0].split(),
+    rescue_args = fields["options"][0].split()
+    require([a for a in rescue_args if a.startswith("rootflags=")] == ["rootflags=subvol=root-ublue-rescue"],
             "Sous-volume de secours BLS différent")
+    require([a for a in rescue_args if a.startswith("systemd.unit=")] == ["systemd.unit=multi-user.target"],
+            "Secours non configuré en mode texte")
+    blocked = {m.replace("-", "_") for a in rescue_args if a.startswith("module_blacklist=")
+               for m in a.partition("=")[2].split(",")}
+    require(MODULES <= blocked, "Blacklist NVIDIA du secours incomplète")
     running_args = Path("/proc/cmdline").read_text().split()
     root, = [arg for arg in running_args if arg.startswith("root=UUID=")]
     require(root in fields["options"][0].split(), "UUID du secours différent")
@@ -540,28 +641,33 @@ def apply_update(manifest, paths, tx):
                     and item[1] == manifest["kernel_evr"] and item[2] == "x86_64"}
     locks = updated_locks(original, expected | kernel_locks)
     # Journal durable avant RPM. Un échec bloque une nouvelle tentative jusqu'à examen.
-    require(not any(os.path.lexists(p) for p in
-                    ("/system-update", "/etc/system-update",
-                     "/var/lib/dnf/offline/offline-transaction-state.toml",
-                     "/usr/lib/sysimage/libdnf5/offline/offline-transaction-state.toml",
-                     "/var/lib/PackageKit/prepared-update")),
-            "Une transaction hors ligne est en attente")
+    check_offline()
+    check_zstd_runtime()
     require(input(f"Taper INSTALLER {target} pour appliquer : ") == f"INSTALLER {target}",
             "Installation annulée")
-    result = tx.test()
+    with system_umask():
+        result = tx.test()
     require(result == tx.TransactionRunResult_SUCCESS,
             f"Test RPM échoué : {tx.transaction_result_to_string(result)}")
     folder, saved, options, roots, default = backup(original, target)
+    records = capture_bls(saved)
     require(LOCKS.read_text() == original, "Le fichier versionlock a changé")
     atomic_write(STATE / "incomplete", str(folder).encode(), 0o600)
     try:
         tx.set_description("Universal Blue NVIDIA / noyau Fedora")
-        result = tx.run()
+        with system_umask():
+            result = tx.run()
         require(result == tx.TransactionRunResult_SUCCESS,
                 f"Transaction DNF échouée : {tx.transaction_result_to_string(result)}")
         require(expected <= installed(), "Inventaire RPM final incomplet")
         require(LOCKS.read_text() == original, "Le fichier versionlock a changé")
         atomic_write(LOCKS, locks.encode(), stat.S_IMODE(LOCKS.stat().st_mode))
+        restore_bls(records)
+        check_zstd_runtime()
+        with system_umask():
+            run("depmod", "-a", target, capture=False)
+            run("dracut", "--force", "--kver", target, capture=False)
+        run("lsinitrd", BOOT / f"initramfs-{target}.img")
         disk_modules(manifest)
         verify_boot(target, saved, options, roots, configure=True)
         run("grubby", "--set-default", BOOT / f"vmlinuz-{target}", capture=False)
@@ -575,31 +681,98 @@ def apply_update(manifest, paths, tx):
         run("sync", "-f", STATE)
     except (Exception, KeyboardInterrupt):
         # Le secours et les archives restent disponibles, même si ce réglage échoue.
-        if Path(default).is_file():
-            subprocess.run(["grubby", "--set-default", default], check=False)
+        rescue_on_failure(records, saved)
         print(f"Transaction potentiellement partielle. Reprise depuis {folder}.", file=sys.stderr)
         raise
     print("Mise à jour vérifiée sur disque. Après redémarrage : update-ublue-nvidia --verify")
 
 
 def verify_running():
-    require(not (STATE / "incomplete").exists(), "Une tentative est à examiner dans /var/lib/ublue-nvidia")
+    require(
+        not (STATE / "incomplete").exists(),
+        "Une tentative est à examiner dans /var/lib/ublue-nvidia"
+    )
+
     expected = STATE / "expected.json"
     release = os.uname().release
-    loaded = Path("/sys/module/nvidia/version").read_text().strip()
+    module_version = Path("/sys/module/nvidia/version")
+
     if expected.exists():
         manifest = json.loads(expected.read_text())
-        require(Path("/proc/sys/kernel/random/boot_id").read_text().strip() != manifest["boot_id"],
-                "Redémarrage requis avant la vérification")
-    else:
-        manifest = {"target_kernel": release, "driver_version": loaded}
-        print("Vérification du système démarré, sans cible d’une installation suivie.")
-    require((release, loaded) == (manifest["target_kernel"], manifest["driver_version"]),
-            "Le noyau ou le pilote chargé diffère de la cible")
-    disk_modules(manifest)
-    run("nvidia-smi", capture=False)
-    print(f"Noyau {release}, NVIDIA {loaded} et signatures des cinq modules vérifiés.")
 
+        require(
+            Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+            != manifest["boot_id"],
+            "Redémarrage requis avant la vérification"
+        )
+    else:
+        require(
+            module_version.exists(),
+            "Module NVIDIA non chargé et aucune cible enregistrée"
+        )
+
+        manifest = {
+            "target_kernel": release,
+            "driver_version": module_version.read_text().strip(),
+        }
+
+        print(
+            "Vérification du système démarré, "
+            "sans cible d’une installation suivie."
+        )
+
+    require(
+        release == manifest["target_kernel"],
+        "Le noyau démarré diffère de la cible"
+    )
+
+    disk_modules(manifest)
+
+    if not module_version.exists():
+        vm = subprocess.run(
+            ["systemd-detect-virt", "--vm", "--quiet"],
+            check=False
+        ).returncode == 0
+
+        require(vm, "Module NVIDIA non chargé.")
+
+        pci_devices = run("lspci", "-n")
+
+        require(
+            not re.search(
+                r"^\S+\s+[0-9a-f]{4}:\s+10de:",
+                pci_devices,
+                re.MULTILINE | re.IGNORECASE
+            ),
+            "Matériel NVIDIA présent mais module non chargé."
+        )
+
+        print(
+            "[WARN] VM sans matériel NVIDIA : "
+            "validation matérielle non applicable."
+        )
+
+        print(
+            f"Noyau {release}, NVIDIA "
+            f"{manifest['driver_version']} sur disque "
+            "et signatures des cinq modules vérifiés."
+        )
+
+        return
+
+    loaded = module_version.read_text().strip()
+
+    require(
+        loaded == manifest["driver_version"],
+        "Le pilote NVIDIA chargé diffère de la cible"
+    )
+
+    run("nvidia-smi", capture=False)
+
+    print(
+        f"Noyau {release}, NVIDIA {loaded} "
+        "et signatures des cinq modules vérifiés."
+    )
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -617,6 +790,7 @@ def main():
             "--apply exige sudo, un staging explicite et les scripts de confiance dans /usr/local/lib/ublue-nvidia")
     require(os.geteuid() != 0 or args.apply, "Exécuter la simulation et verify sans sudo")
     if args.apply:
+        os.umask(0o077)
         os.environ.clear()
         os.environ.update(PATH="/usr/sbin:/usr/bin", LANG="C", LC_ALL="C", HOME="/root")
     else:
@@ -627,7 +801,10 @@ def main():
         return
     with contextlib.ExitStack() as stack:
         if args.apply:
-            STATE.mkdir(mode=0o755, exist_ok=True)
+            if not STATE.exists():
+                STATE.mkdir(mode=0o755)
+                STATE.chmod(0o755)
+            check_offline()
             lock = stack.enter_context((STATE / "maintenance.lock").open("a"))
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             require(not (STATE / "incomplete").exists(), "Une tentative précédente est à examiner")
