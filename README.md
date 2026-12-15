@@ -218,7 +218,9 @@ See [Manual recovery](docs/ublue-nvidia-recovery.md) for the tested recovery sce
 
 - Validated: fresh VM installation, ordinary DNF5 and GNOME Software offline updates, version-lock solver behavior with a controlled test package, staging and empty update simulation, real partial RPM interruption, rescue boot and manual root recovery without a hypervisor rollback.
 - Validated on a physical RTX 3070: script deployment, signed modules, loaded driver, checker and updater verification.
-- Pending: physical rescue boot with LUKS, Fortnite/Easy Anti-Cheat after deployment, and a real nonempty update candidate.
+- Validated on encrypted physical hardware: dedicated rescue boot with LUKS, Secure Boot and SELinux Enforcing, return to the normal root, signed NVIDIA modules, and unchanged rescue file hashes.
+- Fortnite runs with the Vulkan extension workaround `VKD3D_DISABLE_EXTENSIONS=VK_NV_raw_access_chains`; this is not a general GPU stability guarantee.
+- Pending: a real nonempty update candidate.
 - Not implemented: automatic rollback. Full boot/EFI archive restoration and recovery on encrypted physical hardware are not validated.
 
 ### Publishing changes
