@@ -46,6 +46,8 @@ The repository tracks configurations for **macOS and Fedora Linux**. The install
 .
 ├── .chezmoiignore
 ├── .gitignore
+├── docs/
+│   └── ublue-nvidia-recovery.md
 ├── dot_bashrc
 ├── dot_zshrc
 ├── dot_config/
@@ -65,11 +67,20 @@ The repository tracks configurations for **macOS and Fedora Linux**. The install
 │   └── private_Application Support/
 │       └── com.mitchellh.ghostty/
 │           └── config.ghostty
+├── tools/
+│   └── ublue-nvidia-recovery/
+│       ├── VALIDATION.md
+│       ├── recover-boot.py
+│       ├── recover-candidate.py
+│       ├── recover-switch.py
+│       └── recovery_helpers.py
 ├── LICENSE
 └── README.md
 ```
 
 The repository follows chezmoi's naming conventions. For example, `dot_zshrc` is deployed as `~/.zshrc`.
+
+Git tracks `docs/` and `tools/` alongside the dotfiles. [`.chezmoiignore`](.chezmoiignore) excludes both directories from deployment, so `chezmoi apply` leaves them in the source directory.
 
 The `private_` prefix controls local filesystem permissions. It does not make files private on GitHub.
 
@@ -212,7 +223,15 @@ The privileged `--apply` workflow requires an explicit real staging directory, i
 
 The workflow verifies the signed OCI image, Negativo17 RPM signatures, the generic kmod against authenticated OCI contents, five kernel module signatures and compatibility. It checks pending offline transactions and saves a read-only Btrfs root snapshot, boot and EFI archives, and version locks before an RPM transaction. A persistent `incomplete` marker records unfinished work. A hard interruption can bypass error handling.
 
-See [Manual recovery](docs/ublue-nvidia-recovery.md) for the tested recovery scenario and its limitations.
+#### Recovery after an interrupted update
+
+The [manual recovery guide](docs/ublue-nvidia-recovery.md) describes how to recover the root filesystem from a Btrfs snapshot after an interrupted RPM transaction.
+
+**VM testing only.** The [assisted recovery tools](tools/ublue-nvidia-recovery/) are experimental. The maintenance scripts never invoke them. For VM tests, use a root-owned copy in a root-owned directory. Never run them as root from a user-writable checkout.
+
+- `recover-candidate.py` prepares a replacement root using the test journal and an independent RPM inventory.
+- `recover-switch.py` can exchange two Btrfs roots with matching RPM inventories and `fstab`. The Python wrapper still needs a VM test.
+- `recover-boot.py` plans or prepares boot and EFI files for review. It does not automatically restore live partitions. The archives are unauthenticated.
 
 #### Validation status (2026-12-15)
 
@@ -221,7 +240,8 @@ See [Manual recovery](docs/ublue-nvidia-recovery.md) for the tested recovery sce
 - Validated on encrypted physical hardware: dedicated rescue boot with LUKS, Secure Boot and SELinux Enforcing, return to the normal root, signed NVIDIA modules, and unchanged rescue file hashes.
 - Fortnite runs with the Vulkan extension workaround `VKD3D_DISABLE_EXTENSIONS=VK_NV_raw_access_chains`; this is not a general GPU stability guarantee.
 - Pending: a real nonempty update candidate.
-- Not implemented: automatic rollback. Full boot/EFI archive restoration and recovery on encrypted physical hardware are not validated.
+- [Assisted recovery tests](tools/ublue-nvidia-recovery/VALIDATION.md) covered atomic Btrfs root exchange, full boot and EFI archive extraction on isolated filesystems, targeted restoration on live VM partitions followed by a successful boot, and isolated LUKS2 recovery in a BIOS VM.
+- Automatic rollback is unavailable. Full reconstruction of damaged live boot and EFI partitions, interruption during recovery, and complete encrypted-root recovery with UEFI and Secure Boot remain unvalidated.
 
 ### Publishing changes
 
